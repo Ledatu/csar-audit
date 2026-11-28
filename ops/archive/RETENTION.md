@@ -138,6 +138,13 @@ command must verify the execution packet's actual latency, replica/WAL, broker,
 backup and disk budgets before each mutating phase. Absence or failure refuses
 progress. A nonblocking host lock prevents duplicate supervisors.
 
+Each child receives `CSAR_AUDIT_RETENTION_TIMEOUT_SECONDS`, derived from the
+remaining invocation budget with a shutdown margin. Container adapters must
+enforce it inside the container (for example with `timeout` and an init process).
+Stopping only the Docker client can otherwise leave the database worker running.
+The initial complete snapshot comparison may need a separately bounded manual
+invocation; partial comparison never authorizes removal.
+
 The controller observes durable run state and never treats a successful bounded
 export as a sealed cohort, or a partial retirement as completion. It defaults to
 stopping after full restoration (`allow_retirement: false`). Keep it stopped for

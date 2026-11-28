@@ -1,5 +1,11 @@
 ## Thirty-day retention implementation (activation gated)
 
+The bounded supervisor passes a remaining child lifetime through
+`CSAR_AUDIT_RETENTION_TIMEOUT_SECONDS`; container adapters must enforce it inside
+the worker, in addition to the caller timeout. Initial long full comparisons
+require an explicitly bounded manual invocation if they exceed the periodic
+budget. This does not change receiver binaries, audit events or transport.
+
 `ops/archive/RETENTION.md` owns the finite begin/export/seal/restore/retire/finish
 operator contract. Defaults:720h minimum/hot age,200-row retirement, deletion off.
 Migration006 preserves semantic event identities after removal with DB replay and
