@@ -11,6 +11,15 @@ import time
 import uuid
 
 
+class IncompletePhase(Exception):
+    """A recorded child outcome requires durable-state reconciliation."""
+
+
+def progress_key(run):
+    return tuple(run.get(key) for key in ["state", "jobs", "rows", "restored_jobs",
+                                          "verified_jobs", "retired_rows", "export_complete"])
+
+
 def next_phase(state, allow_retirement):
     return {"exporting": "export", "sealed": "restore", "restored": "retire" if allow_retirement else None,
             "retiring": "retire" if allow_retirement else None, "complete": None}[state]
@@ -20,6 +29,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", required=True, type=Path)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--until-complete", action="store_true",
+                        help="drain one fixed cohort during a bounded daily activation")
     args = parser.parse_args()
     if not args.execute:
         parser.error("explicit --execute required; use the CLI preview for read-only inspection")
@@ -28,6 +39,8 @@ def main():
     cfg = json.loads(args.settings.read_text())
     if not isinstance(cfg.get("allow_retirement", False), bool):
         parser.error("allow_retirement must be an explicit boolean")
+    if args.until_complete and not cfg.get("allow_retirement", False):
+        parser.error("until-complete requires previously qualified retirement activation")
     scope = cfg.get("restore_scope", "full")
     dates = cfg.get("restore_dates", "auto")
     if scope not in ["full", "selected_dates"]:
@@ -39,11 +52,19 @@ def main():
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.stat().st_mode & 0o077:
         parser.error("receipt directory must be mode0700")
-    budget = int(cfg.get("max_runtime_seconds", 600))
+    phase_budget = int(cfg.get("max_runtime_seconds", 600))
     steps = int(cfg.get("batch_steps", 16))
     interval = cfg.get("batch_interval_ms", 1000)
-    if not 30 <= budget <= 3600 or not 1 <= steps <= 1000:
+    if not 30 <= phase_budget <= 3600 or not 1 <= steps <= 1000:
         parser.error("runtime or batch budget outside bounds")
+    budget = phase_budget
+    resume_delay = cfg.get("daily_resume_delay_seconds", 15)
+    if args.until_complete:
+        budget = cfg.get("daily_runtime_seconds", 23 * 3600)
+        if type(budget) is not int or not 30 <= budget <= 23 * 3600:
+            parser.error("daily runtime must be an integer between 30 and 82800 seconds")
+        if type(resume_delay) is not int or not 1 <= resume_delay <= 60:
+            parser.error("daily resume delay must be an integer between 1 and 60 seconds")
     if type(interval) is not int or not 100 <= interval <= 60000:
         parser.error("batch interval must be an integer between 100 and 60000 milliseconds")
     workers = cfg.get("workers", 1)
@@ -90,6 +111,8 @@ def main():
         # Bound each child independently. A timeout is uncertain progress; the
         # next invocation reconciles durable status rather than replaying work.
         remaining = budget - (time.monotonic() - started)
+        if args.until_complete:
+            remaining = min(remaining, phase_budget)
         if remaining <= 5:
             raise SystemExit("runtime budget exhausted before starting another phase; progress retained")
         child_env = dict(os.environ)
@@ -107,6 +130,8 @@ def main():
                     if str(uuid.UUID(run["id"])) != run["id"] or run["state"] not in [
                             "exporting", "sealed", "restored", "retiring", "complete"]:
                         raise ValueError("invalid durable status")
+                    if phase != "begin" and run["id"] != run_id:
+                        raise ValueError("durable cohort identity changed")
                     report = candidate
                 except (ValueError, KeyError, TypeError):
                     pass
@@ -121,6 +146,8 @@ def main():
             stream.flush()
             os.fsync(stream.fileno())
         if report is None:
+            if args.until_complete and phase not in ["status", "begin"]:
+                raise IncompletePhase()
             raise SystemExit("retention phase incomplete; protected receipt retained; reconcile before resuming")
         save_current(report["run"])
         return report["run"]
@@ -132,18 +159,33 @@ def main():
         run_id = run["id"]
     if run.get("restore_scope", "full") not in ["full", scope]:
         raise SystemExit("durable restore scope differs from explicit supervisor configuration")
+    stalled = 0
     while time.monotonic() - started < budget - 5:
-        if (run["state"] == "sealed" and scope == "selected_dates"
-                and run.get("restore_scope", "full") == "full" and run["rows"] > 0):
-            run = command("plan-restore")
-        phase = next_phase(run["state"], cfg.get("allow_retirement", False))
-        if phase is None:
-            break
-        run = command(phase)
-        if phase == "export" and run["export_complete"]:
-            run = command("seal")
-        elif phase == "retire" and run["retired_rows"] == run["rows"]:
-            run = command("finish")
+        previous = progress_key(run)
+        try:
+            if (run["state"] == "sealed" and scope == "selected_dates"
+                    and run.get("restore_scope", "full") == "full" and run["rows"] > 0):
+                run = command("plan-restore")
+            phase = next_phase(run["state"], cfg.get("allow_retirement", False))
+            if phase is None:
+                break
+            run = command(phase)
+            if phase == "export" and run["export_complete"]:
+                run = command("seal")
+            elif phase == "retire" and run["retired_rows"] == run["rows"]:
+                run = command("finish")
+            stalled = 0
+        except IncompletePhase:
+            # A timeout/lost response can commit work. Observe the SAME cohort;
+            # never begin another after an uncertain successful finish.
+            run = command("status")
+            stalled = stalled + 1 if progress_key(run) == previous else 0
+            if stalled >= 3:
+                raise SystemExit("daily retention stopped after repeated failure without progress") from None
+            if run["state"] != "complete":
+                time.sleep(min(resume_delay, max(0, budget - (time.monotonic() - started) - 5)))
+    if args.until_complete and run["state"] != "complete":
+        raise SystemExit("daily runtime exhausted; fixed cohort preserved for continuation")
     print(json.dumps({"run": run, "retirement_allowed": cfg.get("allow_retirement", False)}))
 
 

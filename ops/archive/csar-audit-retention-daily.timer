@@ -1,0 +1,12 @@
+[Unit]
+Description=Start one finite audit cohort daily
+
+[Timer]
+# Midnight UTC is 03:00 Europe/Moscow. Override for another installation.
+OnCalendar=*-*-* 00:00:00 UTC
+AccuracySec=1m
+Persistent=true
+Unit=csar-audit-retention-daily.service
+
+[Install]
+WantedBy=timers.target

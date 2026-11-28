@@ -5,6 +5,8 @@
   "source_database": "csar_audit",
   "receipt_dir": "/var/lib/csar-audit-retention",
   "max_runtime_seconds": 600,
+  "daily_runtime_seconds": 82800,
+  "daily_resume_delay_seconds": 15,
   "batch_steps": 16,
   "allow_retirement": false,
   "health_gate_command": ["/opt/csar/audit-retention/qualified-host-health-gate"]

@@ -1,3 +1,8 @@
+Optional daily units run `retention-runner.py --until-complete`: one fixed cohort
+per calendar activation, child600s/activation23h bounds, durable reconciliation,
+and no second cohort after completion. Retirement activation remains explicitly
+gated. Existing periodic defaults are unchanged; no upstream retry/protocol change.
+
 Retention status/sealing read the first ready timestamp before comparing the
 cohort-row cutoff, and separately check assigned work through its partial index.
 This avoids a correlated range choosing a full scan of recent pending history.

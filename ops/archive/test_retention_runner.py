@@ -25,17 +25,19 @@ if phase in ["export","restore"]:
  p=p.with_name("workers.json")
  workers=json.loads(p.read_text()) if p.exists() else []
  workers.append(sys.argv[sys.argv.index("--workers")+1]);p.write_text(json.dumps(workers))
-state={"begin":"exporting","export":"exporting","seal":"sealed","restore":"restored","retire":"retiring","finish":"complete","plan-restore":"sealed"}[phase]
+durable=pathlib.Path(__file__).with_name("durable-state.txt")
+state=durable.read_text() if phase=="status" else {"begin":"exporting","export":"exporting","seal":"sealed","restore":"restored","retire":"retiring","finish":"complete","plan-restore":"sealed"}[phase]
+durable.write_text(state)
 scope=pathlib.Path(__file__).with_name("scope.txt")
 if phase=="plan-restore":
  scope.write_text("selected_dates")
  pathlib.Path(__file__).with_name("dates.txt").write_text(sys.argv[sys.argv.index("--restore-dates")+1])
-print(json.dumps({"run":{"id":"00000000-0000-4000-8000-000000000001","state":state,"rows":200,"retired_rows":200 if phase in ["retire","finish"] else 0,"export_complete":True,"restore_scope":scope.read_text() if scope.exists() else "full"}}))
+print(json.dumps({"run":{"id":"00000000-0000-4000-8000-000000000001","state":state,"rows":200,"retired_rows":200 if state in ["retiring","complete"] else 0,"export_complete":True,"restore_scope":scope.read_text() if scope.exists() else "full"}}))
 '''
 
 
 class RunnerTest(unittest.TestCase):
-    def run_fixture(self, root, *, allow=False, health=True, binary=FAKE, interval=None, scope=None, dates="auto", workers=None):
+    def run_fixture(self, root, *, allow=False, health=True, binary=FAKE, interval=None, scope=None, dates="auto", workers=None, daily=False, daily_budget=None, delay=1):
         executable = root / "fake-archive"
         executable.write_text(binary)
         executable.chmod(0o700)
@@ -53,9 +55,15 @@ class RunnerTest(unittest.TestCase):
         if scope is not None:
             config["restore_scope"] = scope
             config["restore_dates"] = dates
+        if daily_budget is not None:
+            config["daily_runtime_seconds"] = daily_budget
+        config["daily_resume_delay_seconds"] = delay
         settings.write_text(json.dumps(config))
         settings.chmod(0o600)
-        return subprocess.run([sys.executable, str(RUNNER), "--settings", str(settings), "--execute"],
+        argv=[sys.executable, str(RUNNER), "--settings", str(settings), "--execute"]
+        if daily:
+            argv.append("--until-complete")
+        return subprocess.run(argv,
                               capture_output=True, text=True, timeout=10)
 
     def test_default_stops_after_full_restore(self):
@@ -147,6 +155,89 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(len(receipts), 1)
             self.assertIsNone(json.loads(receipts[0].read_text())["report"])
             self.assertFalse((root / "receipts/current-run.json").exists())
+
+    def test_daily_drains_one_cohort_and_bounds_each_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            result=self.run_fixture(root,allow=True,daily=True,daily_budget=82800)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads((root/"phases.json").read_text()),
+                             ["begin","export","seal","restore","retire","finish"])
+            self.assertEqual(json.loads(result.stdout)["run"]["state"],"complete")
+
+    def test_daily_requires_qualified_retirement_activation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            result=self.run_fixture(root,daily=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse((root/"phases.json").exists())
+
+    def test_daily_reconciles_lost_finish_without_beginning_another_cohort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            binary=FAKE.replace('scope=pathlib.Path',
+                                'if phase=="finish": raise SystemExit(1)\nscope=pathlib.Path')
+            result=self.run_fixture(root,allow=True,daily=True,binary=binary)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads((root/"phases.json").read_text()),
+                             ["begin","export","seal","restore","retire","finish","status"])
+            self.assertEqual(json.loads(result.stdout)["run"]["state"],"complete")
+
+    def test_daily_stops_after_repeated_failure_without_progress(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            binary=FAKE.replace('scope=pathlib.Path',
+                                'if phase=="export": raise SystemExit(1)\nscope=pathlib.Path')
+            result=self.run_fixture(root,allow=True,daily=True,binary=binary)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn("repeated failure without progress",result.stderr)
+            self.assertEqual(json.loads((root/"phases.json").read_text()),
+                             ["begin","export","status","export","status","export","status"])
+
+    def test_daily_reconciles_partial_child_before_resuming_same_cohort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            binary=FAKE.replace('scope=pathlib.Path','''marker=pathlib.Path(__file__).with_name("lost-retire.txt")
+if phase=="retire" and not marker.exists():
+ marker.write_text("committed")
+ raise SystemExit(1)
+scope=pathlib.Path''')
+            result=self.run_fixture(root,allow=True,daily=True,binary=binary)
+            self.assertEqual(result.returncode,0,result.stderr)
+            phases=json.loads((root/"phases.json").read_text())
+            self.assertEqual(phases.count("begin"),1)
+            self.assertEqual(phases[-4:],["retire","status","retire","finish"])
+
+    def test_cohort_identity_drift_refuses_progress(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            binary=FAKE.replace('"id":"00000000-0000-4000-8000-000000000001"',
+                                '"id":"00000000-0000-4000-8000-000000000001" if phase=="begin" else "00000000-0000-4000-8000-000000000002"')
+            result=self.run_fixture(root,allow=True,binary=binary)
+            self.assertNotEqual(result.returncode,0)
+            self.assertEqual(json.loads((root/"phases.json").read_text()),["begin","export"])
+
+    def test_daily_invalid_budget_and_delay_refuse_before_execution(self):
+        for budget in [0,29,82801,True,"82800"]:
+            with self.subTest(budget=budget),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                result=self.run_fixture(root,allow=True,daily=True,daily_budget=budget)
+                self.assertNotEqual(result.returncode,0)
+                self.assertFalse((root/"phases.json").exists())
+        for delay in [0,61,True,"15"]:
+            with self.subTest(delay=delay),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                result=self.run_fixture(root,allow=True,daily=True,delay=delay)
+                self.assertNotEqual(result.returncode,0)
+                self.assertFalse((root/"phases.json").exists())
+
+    def test_daily_timer_has_only_one_calendar_trigger(self):
+        timer=RUNNER.with_name("csar-audit-retention-daily.timer").read_text()
+        self.assertIn("OnCalendar=*-*-* 00:00:00 UTC",timer)
+        self.assertNotIn("OnUnitInactiveSec",timer)
+        service=RUNNER.with_name("csar-audit-retention-daily.service").read_text()
+        self.assertIn("--until-complete",service)
+        self.assertIn("Restart=no",service)
 
 
 if __name__ == "__main__":
