@@ -1,3 +1,8 @@
+Retention status/sealing partition pending eligibility by nullable job ownership,
+so existing ready/job partial indexes cover both unassigned and in-flight work.
+Finished exports do not require scanning all recent pending rows on every scrape.
+The proof, cutoff and bootstrap conditions remain unchanged; no extra index.
+
 The qualified retention health adapter checks pending WAL count and oldest age,
 even when uploads are succeeding. Defaults64segments/120s use existing native
 metrics; absent/nonfinite observations refuse. Existing backup/disk/replica/WAL
