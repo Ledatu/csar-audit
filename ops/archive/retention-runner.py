@@ -132,6 +132,10 @@ def main():
                         raise ValueError("invalid durable status")
                     if phase != "begin" and run["id"] != run_id:
                         raise ValueError("durable cohort identity changed")
+                    # A completed historical cohort keeps its original policy;
+                    # a later daily cohort may explicitly choose full restore.
+                    if run["state"] != "complete" and run.get("restore_scope", "full") not in ["full", scope]:
+                        raise ValueError("durable restore scope differs from configuration")
                     report = candidate
                 except (ValueError, KeyError, TypeError):
                     pass
@@ -157,8 +161,6 @@ def main():
     if run["state"] == "complete":
         run = command("begin")
         run_id = run["id"]
-    if run.get("restore_scope", "full") not in ["full", scope]:
-        raise SystemExit("durable restore scope differs from explicit supervisor configuration")
     stalled = 0
     while time.monotonic() - started < budget - 5:
         previous = progress_key(run)

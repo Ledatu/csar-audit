@@ -217,6 +217,37 @@ scope=pathlib.Path''')
             self.assertNotEqual(result.returncode,0)
             self.assertEqual(json.loads((root/"phases.json").read_text()),["begin","export"])
 
+    def test_daily_reconciled_scope_drift_refuses_retirement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            binary=FAKE.replace('scope=pathlib.Path',
+                                'if phase=="restore": raise SystemExit(1)\nscope=pathlib.Path')
+            binary=binary.replace('scope.read_text() if scope.exists() else "full"',
+                                  '"selected_dates" if phase=="status" else "full"')
+            result=self.run_fixture(root,allow=True,daily=True,binary=binary)
+            self.assertNotEqual(result.returncode,0)
+            self.assertEqual(json.loads((root/"phases.json").read_text()),
+                             ["begin","export","seal","restore","status"])
+
+    def test_completed_selected_cohort_allows_next_daily_full_cohort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            receipts=root/"receipts"
+            receipts.mkdir(mode=0o700)
+            (receipts/"current-run.json").write_text(json.dumps({
+                "id":"00000000-0000-4000-8000-000000000002", "state":"complete",
+                "restore_scope":"selected_dates"}))
+            (root/"durable-state.txt").write_text("complete")
+            binary=FAKE.replace('"id":"00000000-0000-4000-8000-000000000001"',
+                                '"id":"00000000-0000-4000-8000-000000000002" if phase=="status" else "00000000-0000-4000-8000-000000000001"')
+            binary=binary.replace('scope.read_text() if scope.exists() else "full"',
+                                  '"selected_dates" if phase=="status" else "full"')
+            result=self.run_fixture(root,allow=True,daily=True,binary=binary)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads((root/"phases.json").read_text()),
+                             ["status","begin","export","seal","restore","retire","finish"])
+            self.assertEqual(json.loads(result.stdout)["run"]["restore_scope"],"full")
+
     def test_daily_invalid_budget_and_delay_refuse_before_execution(self):
         for budget in [0,29,82801,True,"82800"]:
             with self.subTest(budget=budget),tempfile.TemporaryDirectory() as directory:
