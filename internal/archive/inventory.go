@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,13 +28,17 @@ type InventoryPart struct {
 	Rows    int64  `json:"rows"`
 }
 type InventoryManifest struct {
-	Version     int             `json:"version"`
-	RunID       string          `json:"run_id"`
-	Environment string          `json:"environment"`
-	Cutoff      time.Time       `json:"cutoff"`
-	Jobs        int64           `json:"jobs"`
-	Rows        int64           `json:"rows"`
-	Parts       []InventoryPart `json:"parts"`
+	Version      int             `json:"version"`
+	RunID        string          `json:"run_id"`
+	Environment  string          `json:"environment"`
+	Cutoff       time.Time       `json:"cutoff"`
+	Jobs         int64           `json:"jobs"`
+	Rows         int64           `json:"rows"`
+	Parts        []InventoryPart `json:"parts"`
+	RestoreScope string          `json:"restore_scope,omitempty"`
+	RestoreDates []string        `json:"restore_dates,omitempty"`
+	SampleJobs   int64           `json:"sample_jobs,omitempty"`
+	SampleRows   int64           `json:"sample_rows,omitempty"`
 }
 type InventoryReceipt struct {
 	Key           string            `json:"key"`
@@ -95,6 +100,25 @@ func inventoryPrefix(environment, id string) (string, error) {
 	return "audit/retention/v1/" + environment + "/" + id + "/", nil
 }
 
+func inventoryManifestPrefix(manifest *InventoryManifest) (string, error) {
+	prefix, err := inventoryPrefix(manifest.Environment, manifest.RunID)
+	if err != nil {
+		return "", err
+	}
+	if manifest.RestoreScope == SelectedDatesRestoreScope {
+		dates, err := canonicalRestoreDates(manifest.RestoreDates)
+		if err != nil || len(dates) == 0 {
+			return "", errors.New("selected inventory dates required")
+		}
+		encoded, err := json.Marshal(dates)
+		if err != nil {
+			return "", err
+		}
+		prefix += "selected-dates/" + digest(encoded) + "/"
+	}
+	return prefix, nil
+}
+
 // ExportInventory publishes an independently discoverable, bounded manifest
 // tree. Sealed membership makes replay deterministic after a lost receipt.
 func (j *Jobs) ExportInventory(ctx context.Context, objects Objects, environment, runID string) (*InventoryReceipt, error) {
@@ -105,11 +129,15 @@ func (j *Jobs) ExportInventory(ctx context.Context, objects Objects, environment
 	if run.State != "sealed" {
 		return nil, errors.New("inventory requires sealed run")
 	}
-	prefix, err := inventoryPrefix(environment, runID)
+	root := InventoryManifest{Version: 1, RunID: runID, Environment: environment, Cutoff: run.Cutoff, Jobs: run.Jobs, Rows: run.Rows}
+	if run.RestoreScope == SelectedDatesRestoreScope {
+		root.RestoreScope, root.RestoreDates = run.RestoreScope, run.RestoreDates
+		root.SampleJobs, root.SampleRows = run.SampleJobs, run.SampleRows
+	}
+	prefix, err := inventoryManifestPrefix(&root)
 	if err != nil {
 		return nil, err
 	}
-	root := InventoryManifest{Version: 1, RunID: runID, Environment: environment, Cutoff: run.Cutoff, Jobs: run.Jobs, Rows: run.Rows}
 	cursor := "00000000-0000-0000-0000-000000000000"
 	var jobs, total int64
 	for {
@@ -168,12 +196,22 @@ func VerifyInventory(ctx context.Context, objects Objects, receipt *InventoryRec
 		return errors.New("inventory receipt required")
 	}
 	receipt.verified = false
-	prefix, err := inventoryPrefix(receipt.Manifest.Environment, receipt.Manifest.RunID)
+	prefix, err := inventoryManifestPrefix(&receipt.Manifest)
 	if err != nil {
 		return err
 	}
 	if receipt.Manifest.Version != 1 || receipt.Key != prefix+"manifest.json" {
 		return errors.New("inventory identity invalid")
+	}
+	if receipt.Manifest.RestoreScope == "" && (len(receipt.Manifest.RestoreDates) > 0 || receipt.Manifest.SampleJobs != 0 || receipt.Manifest.SampleRows != 0) {
+		return errors.New("full inventory has unexpected selected-date metadata")
+	}
+	if receipt.Manifest.RestoreScope != "" {
+		m := &receipt.Manifest
+		dates, err := canonicalRestoreDates(m.RestoreDates)
+		if err != nil || m.RestoreScope != SelectedDatesRestoreScope || len(dates) == 0 || !slices.Equal(dates, m.RestoreDates) || m.SampleJobs < 1 || m.SampleJobs > m.Jobs || m.SampleRows < 1 || m.SampleRows > m.Rows {
+			return errors.New("inventory restore scope invalid")
+		}
 	}
 	expected, err := json.Marshal(receipt.Manifest)
 	if err != nil {

@@ -1,3 +1,17 @@
+## Explicit selected-date retention verification
+
+The operator keeps full-cohort restoration as its default. `plan-restore` can
+freeze an explicitly requested set of UTC dates after sealing. Those compressed
+batches undergo real isolated PostgreSQL import, exact replay and one final
+sample-wide snapshot comparison. Remaining batches are re-encoded from bounded
+hot rows against original upload checksums and checked with pinned-version/size
+HEAD requests; no additional payload download. Reports/inventory distinguish
+actual restored jobs from content/object-verified jobs. Retirement rechecks source
+identity/receipt/age and object existence; no fabricated restored markers.
+Opt-in export/selected verification concurrency is bounded to four, default one;
+planner advisory locking and per-job token/lease fencing remain authoritative.
+Receiver images, CSAR protocol and retry configuration are unaffected.
+
 ## Thirty-day retention implementation (activation gated)
 
 The bounded supervisor passes a remaining child lifetime through

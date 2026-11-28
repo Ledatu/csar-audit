@@ -1,9 +1,12 @@
 # Thirty-day hot history and verified S3 retention
 
 The archive operator implements separate, resumable phases. Exporting does not
-permit deletion. Before the first removal in a finite cohort, every batch must
-be imported into one isolated PostgreSQL database, compared in a complete read-only
-snapshot and covered by an independently readable, version-pinned S3 inventory.
+permit deletion. Before the first removal in a finite cohort, the configured restore scope must
+be verified and every batch covered by an independently readable, version-pinned
+S3 inventory. The default imports every batch into isolated PostgreSQL and compares
+the entire cohort in one read-only target snapshot. Explicit selected-date mode
+fully imports the chosen UTC dates and verifies remaining batch contents against
+original upload checksums and immutable object metadata.
 Archive objects have no automatic expiry. ClickHouse is not involved.
 
 ## Prerequisites
@@ -81,6 +84,26 @@ If the isolated target is lost/damaged before retirement preparation, the explic
 `reset-restore` phase records the previous target/progress and clears authorization
 without changing any hot history. It is refused after preparation/removal starts.
 
+An explicit alternative is `retention plan-restore --restore-dates auto --run
+RUN_UUID --config /protected/writer.yaml --execute`, after sealing and before any
+restore progress. `auto` freezes the oldest populated, busiest and latest complete
+UTC dates (deduplicated); a comma-separated list of up to seven dates is also
+accepted. Whole compressed batches crossing a date boundary are included. The
+selection cannot change after freezing. Reports and inventory record
+`restore_scope=selected_dates`, dates, actual sample counts and separate
+`verified_jobs`/`restored_jobs`; this is not a full-cohort restore claim.
+
+Selected batches undergo the same real PG import, exact replay and final complete
+sample snapshot comparison. Other batches are reconstructed from bounded hot rows
+in a single read-only snapshot and must match their original uncompressed archive
+descriptor/checksum. Both objects must still have their original pinned versions
+and exact sizes via HEAD. This avoids downloading nonselected payloads again;
+every payload was already downloaded and checksum-verified during export.
+Source fingerprints and receipt times are recorded separately from actual restore
+fingerprints and rechecked atomically before deletion. Selected mode rechecks
+object metadata before retirement; default full mode retains payload readback.
+Missing/changed objects or source/target content refuse progress.
+
 Keep retirement disabled until the production restore and bucket-safeguard gates
 are accepted. Then enable it only in the qualified operator config and run:
 
@@ -94,12 +117,18 @@ rechecks the pinned inventory; each removal re-verifies its archive. Transaction
 remove at most200 exact manifest IDs, recheck age/content/first receipt, preserve
 replay identities and atomically record progress. Schema expansion without an
 updated codec stops retirement. The old membership FK is replaced in a short,
-separate preparation transaction after full restoration, before per-event locks;
+separate preparation transaction after the configured restore proof, before per-event locks;
 the database delete guard remains active. No DB transaction spans S3 IO.
 After every cohort job is reconciled, `retention finish` marks it complete.
 A new `begin` then creates the next fixed-cutoff cohort. Commands return bounded
 metadata; a supervisor may repeat bounded phases, never infer the next phase from
 exit0 alone. State, exact coverage and live safety gates determine progression.
+
+Export and selected-date verification support explicit `--workers 1..4` (default
+one); retirement remains serial. Planning and per-job lease fencing remain active.
+The supervisor accepts `workers` with the same bounds and defaults, plus explicit
+`restore_scope: selected_dates` and `restore_dates: auto` (or a list). Existing
+installations retain one worker and full-cohort restoration.
 
 Default inter-batch spacing is1s; minimum100ms and maximum1000 steps/invocation.
 Tune only from actual measured latency/WAL/replica/disk budgets. PG errors,

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +20,7 @@ import (
 	"github.com/ledatu/csar-audit/internal/store"
 	"github.com/ledatu/csar-core/audit"
 	"github.com/ledatu/csar-core/s3store"
+	"golang.org/x/sync/errgroup"
 )
 
 type retentionOperator struct {
@@ -35,7 +37,7 @@ func runRetention(ctx context.Context, args []string, output io.Writer) error {
 	}
 	phase := args[0]
 	switch phase {
-	case "begin", "export", "seal", "restore", "retire", "finish", "status", "preview", "reset-restore":
+	case "begin", "export", "seal", "restore", "retire", "finish", "status", "preview", "reset-restore", "plan-restore":
 	default:
 		return errors.New("unknown retention phase")
 	}
@@ -48,8 +50,13 @@ func runRetention(ctx context.Context, args []string, output io.Writer) error {
 	execute := flags.Bool("execute", false, "permit this explicit phase to mutate its scoped state")
 	maxSteps := flags.Int("max-steps", 1, "bounded work before returning a resumable report")
 	interval := flags.Duration("interval", time.Second, "minimum delay between batches")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *configPath == "" || *sourceDatabase == "" || *maxSteps < 1 || *maxSteps > 1000 || *interval < 100*time.Millisecond {
+	workers := flags.Int("workers", 1, "bounded export or selected-date verification workers")
+	restoreDateValue := flags.String("restore-dates", "auto", "selected UTC dates or auto; only for plan-restore")
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *configPath == "" || *sourceDatabase == "" || *maxSteps < 1 || *maxSteps > 1000 || *interval < 100*time.Millisecond || *workers < 1 || *workers > 4 {
 		return errors.New("invalid explicit retention arguments")
+	}
+	if *workers != 1 && phase != "export" && phase != "restore" {
+		return errors.New("workers apply only to export and selected restore verification")
 	}
 	if phase != "status" && phase != "preview" && !*execute {
 		return errors.New("retention mutation requires explicit --execute")
@@ -59,6 +66,16 @@ func runRetention(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil || id == uuid.Nil || id.String() != *runID {
 			return errors.New("canonical retention run UUID required")
 		}
+	}
+	var restoreDates []string
+	if phase == "plan-restore" {
+		var parseErr error
+		restoreDates, parseErr = archive.ParseRestoreDates(*restoreDateValue)
+		if parseErr != nil {
+			return parseErr
+		}
+	} else if *restoreDateValue != "auto" {
+		return errors.New("restore dates require plan-restore")
 	}
 	cfg, err := loadArchiveConfig(*configPath)
 	if err != nil {
@@ -114,6 +131,11 @@ func runRetention(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil {
 			return errors.New("retention run creation failed")
 		}
+	case "plan-restore":
+		if err := op.jobs.Migrate(ctx); err != nil {
+			return errors.New("retention metadata migration failed")
+		}
+		err = op.jobs.PlanSelectedRestore(ctx, *runID, restoreDates)
 	case "reset-restore":
 		err = op.jobs.ResetRestore(ctx, *runID)
 	case "seal":
@@ -145,9 +167,9 @@ func runRetention(ctx context.Context, args []string, output io.Writer) error {
 		}
 		switch phase {
 		case "export":
-			err = op.export(ctx, *maxSteps, *interval)
+			err = op.export(ctx, *maxSteps, *interval, *workers)
 		case "restore":
-			err = op.restore(ctx, *runID, targetConfig, *maxSteps, *interval)
+			err = op.restore(ctx, *runID, targetConfig, *maxSteps, *interval, *workers)
 		case "retire":
 			err = op.retire(ctx, *runID, *maxSteps, *interval)
 		}
@@ -181,23 +203,34 @@ func retentionWait(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 }
-func (op *retentionOperator) export(ctx context.Context, steps int, interval time.Duration) error {
+func (op *retentionOperator) export(ctx context.Context, steps int, interval time.Duration, workers int) error {
+	op.jobs.MaxActiveExports = workers
 	worker := archive.Worker{Jobs: op.jobs, Objects: op.writer, Environment: op.cfg.Environment}
+	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(workers)
+	var done atomic.Bool
 	for range steps {
-		worked, err := worker.Tick(ctx)
-		if err != nil {
-			return err
+		if ctx.Err() != nil || done.Load() {
+			break
 		}
-		if !worked {
-			return nil
-		}
-		if err := retentionWait(ctx, interval); err != nil {
-			return err
-		}
+		group.Go(func() error {
+			if ctx.Err() != nil || done.Load() {
+				return ctx.Err()
+			}
+			worked, err := worker.Tick(ctx)
+			if err != nil {
+				return err
+			}
+			if !worked {
+				done.Store(true)
+				return nil
+			}
+			return retentionWait(ctx, interval)
+		})
 	}
-	return nil
+	return group.Wait()
 }
-func (op *retentionOperator) restore(ctx context.Context, id string, cfg *pgxpool.Config, steps int, interval time.Duration) error {
+func (op *retentionOperator) restore(ctx context.Context, id string, cfg *pgxpool.Config, steps int, interval time.Duration, workers int) error {
 	// All S3 records are read with recovery credentials, not the writer's rights.
 	target, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -211,35 +244,67 @@ func (op *retentionOperator) restore(ctx context.Context, id string, cfg *pgxpoo
 	if err := op.jobs.BindRestoreTarget(ctx, id, target); err != nil {
 		return err
 	}
+	status, err := op.jobs.RunStatus(ctx, id)
+	if err != nil {
+		return err
+	}
+	selected := status.RestoreScope == archive.SelectedDatesRestoreScope
+	if selected && workers > 1 {
+		jobs, err := op.jobs.PendingVerificationJobs(ctx, id, steps)
+		if err != nil {
+			return err
+		}
+		if len(jobs) == 0 {
+			return op.authorize(ctx, id, target)
+		}
+		group, ctx := errgroup.WithContext(ctx)
+		group.SetLimit(workers)
+		for i := range jobs {
+			job := &jobs[i]
+			if ctx.Err() != nil {
+				break
+			}
+			group.Go(func() error {
+				if !job.Sample {
+					if err := op.jobs.VerifyStoredBatch(ctx, id, job.ID, op.reader, &job.Receipt); err != nil {
+						return err
+					}
+				} else {
+					if err := op.restoreJob(ctx, id, job.ID, &job.Receipt, pg, target, true); err != nil {
+						return err
+					}
+				}
+				return retentionWait(ctx, interval)
+			})
+		}
+		return group.Wait()
+	}
 	for range steps {
-		jobID, receipt, err := op.jobs.NextRunJob(ctx, id, true)
+		var jobID string
+		var receipt *archive.ExportReceipt
+		var sample bool
+		var err error
+		if selected {
+			jobID, receipt, sample, err = op.jobs.NextVerificationJob(ctx, id)
+		} else {
+			jobID, receipt, err = op.jobs.NextRunJob(ctx, id, true)
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return op.authorize(ctx, id, target)
 		}
 		if err != nil {
 			return err
 		}
-		manifest, records, err := archive.Restore(ctx, op.reader, receipt.ManifestKey, receipt.ManifestVersionID)
-		if err != nil {
-			return err
+		if selected && !sample {
+			if err := op.jobs.VerifyStoredBatch(ctx, id, jobID, op.reader, receipt); err != nil {
+				return err
+			}
+			if err := retentionWait(ctx, interval); err != nil {
+				return err
+			}
+			continue
 		}
-		if !reflect.DeepEqual(*manifest, receipt.Manifest) {
-			return errors.New("restore manifest differs from catalog")
-		}
-		events := make([]audit.Event, len(records))
-		receipts := make([]*time.Time, len(records))
-		for i := range records {
-			events[i] = records[i].Event
-			receipts[i] = records[i].ReceivedAt
-		}
-		if err := pg.RestoreBatch(ctx, events, receipts); err != nil {
-			return err
-		}
-		// Repeat an import to exercise the real exact-replay path for every batch.
-		if err := pg.RestoreBatch(ctx, events, receipts); err != nil {
-			return err
-		}
-		if err := op.jobs.RecordRestore(ctx, id, jobID, target, receipt); err != nil {
+		if err := op.restoreJob(ctx, id, jobID, receipt, pg, target, selected); err != nil {
 			return err
 		}
 		if err := retentionWait(ctx, interval); err != nil {
@@ -248,8 +313,49 @@ func (op *retentionOperator) restore(ctx context.Context, id string, cfg *pgxpoo
 	}
 	return nil
 }
+func (op *retentionOperator) restoreJob(ctx context.Context, id, jobID string, receipt *archive.ExportReceipt, pg *store.Postgres, target *pgxpool.Pool, selected bool) error {
+	manifest, records, err := archive.Restore(ctx, op.reader, receipt.ManifestKey, receipt.ManifestVersionID)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(*manifest, receipt.Manifest) {
+		return errors.New("restore manifest differs from catalog")
+	}
+	events := make([]audit.Event, len(records))
+	receipts := make([]*time.Time, len(records))
+	for i := range records {
+		events[i] = records[i].Event
+		receipts[i] = records[i].ReceivedAt
+	}
+	if err := pg.RestoreBatch(ctx, events, receipts); err != nil {
+		return err
+	}
+	// Repeat an import to exercise the real exact-replay path for every batch.
+	if err := pg.RestoreBatch(ctx, events, receipts); err != nil {
+		return err
+	}
+	if err := op.jobs.RecordRestore(ctx, id, jobID, target, receipt); err != nil {
+		return err
+	}
+	if selected {
+		if err := op.jobs.MarkRestoredVerified(ctx, id, jobID); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
 func (op *retentionOperator) authorize(ctx context.Context, id string, target *pgxpool.Pool) error {
-	proof, err := op.jobs.VerifyFullRestore(ctx, id, target)
+	status, err := op.jobs.RunStatus(ctx, id)
+	if err != nil {
+		return err
+	}
+	var proof *archive.RestoreProof
+	if status.RestoreScope == archive.SelectedDatesRestoreScope {
+		proof, err = op.jobs.VerifySelectedDatesRestore(ctx, id, target)
+	} else {
+		proof, err = op.jobs.VerifyFullRestore(ctx, id, target)
+	}
 	if err != nil {
 		return err
 	}
@@ -263,6 +369,11 @@ func (op *retentionOperator) authorize(ctx context.Context, id string, target *p
 	return op.jobs.AuthorizeRun(ctx, id, inventory, proof)
 }
 func (op *retentionOperator) retire(ctx context.Context, id string, steps int, interval time.Duration) error {
+	status, err := op.jobs.RunStatus(ctx, id)
+	if err != nil {
+		return err
+	}
+	selected := status.RestoreScope == archive.SelectedDatesRestoreScope
 	var raw []byte
 	if err := op.source.QueryRow(ctx, `SELECT inventory FROM audit_retention_runs WHERE id=$1 AND state IN ('restored','retiring')`, id).Scan(&raw); err != nil {
 		return err
@@ -288,12 +399,18 @@ func (op *retentionOperator) retire(ctx context.Context, id string, steps int, i
 		if receipt.Manifest.Chunk.Rows > op.cfg.Retirement.BatchSize {
 			return errors.New("existing chunk exceeds configured retirement batch cap")
 		}
-		manifest, _, err := archive.Restore(ctx, op.reader, receipt.ManifestKey, receipt.ManifestVersionID)
-		if err != nil {
-			return err
-		}
-		if !reflect.DeepEqual(*manifest, receipt.Manifest) {
-			return errors.New("retirement archive differs from restored manifest")
+		if selected {
+			if err := archive.CheckReceiptObjects(ctx, op.reader, receipt); err != nil {
+				return err
+			}
+		} else {
+			manifest, _, err := archive.Restore(ctx, op.reader, receipt.ManifestKey, receipt.ManifestVersionID)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(*manifest, receipt.Manifest) {
+				return errors.New("retirement archive differs from restored manifest")
+			}
 		}
 		if _, err := op.jobs.RetireJob(ctx, id, jobID, op.cfg.Retirement.HotWindow.Std()); err != nil {
 			return err

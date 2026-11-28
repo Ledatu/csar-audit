@@ -161,11 +161,13 @@ const pendingMetricsQuery = `SELECT
  COALESCE(GREATEST(extract(epoch FROM statement_timestamp()-(SELECT oldest_at FROM audit_archive_pending ORDER BY oldest_at,event_id LIMIT 1)),0),0)::float8,
  (SELECT complete FROM audit_archive_queue_state WHERE singleton)`
 
+const recordBudgetExpression = `6::bigint*octet_length(to_jsonb(e)::text)+1024`
+
 const candidateQuery = `WITH selected AS MATERIALIZED (
  SELECT event_id,eligible_at FROM audit_archive_pending WHERE job_id IS NULL
  AND eligible_at<COALESCE((SELECT cutoff+make_interval(secs=>(SELECT minimum_age_seconds FROM audit_archive_policy WHERE singleton)) FROM audit_retention_runs WHERE id=NULLIF($2,'')::uuid),statement_timestamp()) ORDER BY eligible_at,event_id LIMIT $3
 ), candidates AS MATERIALIZED (
- SELECT e.id,s.eligible_at,6::bigint*octet_length(to_jsonb(e)::text)+1024 AS budget
+ SELECT e.id,s.eligible_at,` + recordBudgetExpression + ` AS budget
  FROM selected s JOIN audit_events e ON e.id=s.event_id
 ), bounded AS (
  SELECT id,sum(budget) OVER(ORDER BY eligible_at,id) AS cumulative FROM candidates

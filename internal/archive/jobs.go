@@ -17,10 +17,11 @@ const archiveDBTimeout = 15 * time.Second
 var ErrArchiveLeaseLost = errors.New("archive job lease lost")
 
 type Jobs struct {
-	Pool       *pgxpool.Pool
-	MinimumAge time.Duration
-	BatchSize  int
-	RunID      string
+	Pool             *pgxpool.Pool
+	MinimumAge       time.Duration
+	BatchSize        int
+	RunID            string
+	MaxActiveExports int
 }
 type Job struct {
 	ID, Environment, Token, Coverage string
@@ -29,7 +30,7 @@ type Job struct {
 }
 
 // Migrate creates metadata only. Membership protects hot rows from accidental
-// deletion until the separate full-restore retirement gate replaces that FK.
+// deletion until the separate configured-verification gate replaces that FK.
 func (j *Jobs) Migrate(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, archiveDBTimeout)
 	defer cancel()
@@ -69,10 +70,18 @@ CREATE INDEX IF NOT EXISTS audit_archive_members_job ON audit_archive_members(jo
 }
 
 // Claim serializes planning across replicas. Membership, not a timestamp cursor,
-// catches late commits. One live lease coordinates all archive jobs in this DB.
+// catches late commits. Default is one live export; explicit operators may use
+// up to four fenced jobs without weakening the global planning lock.
 func (j *Jobs) Claim(ctx context.Context, environment string) (*Job, error) {
 	if _, err := batchPrefix(environment, uuid.NewString(), time.Now()); err != nil {
 		return nil, err
+	}
+	limit := j.MaxActiveExports
+	if limit == 0 {
+		limit = 1
+	}
+	if limit < 1 || limit > 4 {
+		return nil, errors.New("active archive export limit outside bounds")
 	}
 	ctx, cancel := context.WithTimeout(ctx, archiveDBTimeout)
 	defer cancel()
@@ -85,11 +94,11 @@ func (j *Jobs) Claim(ctx context.Context, environment string) (*Job, error) {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(839106410825)`); err != nil {
 			return err
 		}
-		var active bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM audit_archive_jobs WHERE state='planned' AND lease_until>clock_timestamp())`).Scan(&active); err != nil {
+		var active int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM audit_archive_jobs WHERE state='planned' AND lease_until>clock_timestamp()`).Scan(&active); err != nil {
 			return err
 		}
-		if active {
+		if active >= limit {
 			return nil
 		}
 		runID := j.RunID
@@ -111,7 +120,7 @@ func (j *Jobs) Claim(ctx context.Context, environment string) (*Job, error) {
 		}
 		candidate := &Job{Token: uuid.NewString()}
 		err := tx.QueryRow(ctx, `SELECT id::text,environment,planned_at,rows,coverage_sha256 FROM audit_archive_jobs
- WHERE state='planned' AND next_attempt<=clock_timestamp() AND ($1='' OR EXISTS(SELECT 1 FROM audit_retention_run_jobs r WHERE r.job_id=audit_archive_jobs.id AND r.run_id=NULLIF($1,'')::uuid)) ORDER BY planned_at,id FOR UPDATE LIMIT 1`, runID).Scan(&candidate.ID, &candidate.Environment, &candidate.PlannedAt, &candidate.Rows, &candidate.Coverage)
+ WHERE state='planned' AND next_attempt<=clock_timestamp() AND (lease_until IS NULL OR lease_until<=clock_timestamp()) AND ($1='' OR EXISTS(SELECT 1 FROM audit_retention_run_jobs r WHERE r.job_id=audit_archive_jobs.id AND r.run_id=NULLIF($1,'')::uuid)) ORDER BY planned_at,id FOR UPDATE LIMIT 1`, runID).Scan(&candidate.ID, &candidate.Environment, &candidate.PlannedAt, &candidate.Rows, &candidate.Coverage)
 		switch {
 		case err == nil:
 			if candidate.Environment != environment {
