@@ -17,23 +17,30 @@ if not 1 <= limit <= 25: raise SystemExit("child lifetime exceeds fixture budget
 p=pathlib.Path(__file__).with_name("phases.json")
 phases=json.loads(p.read_text()) if p.exists() else []
 phase=sys.argv[2];phases.append(phase);p.write_text(json.dumps(phases))
+if phase in ["export","restore","retire"]:
+ p=p.with_name("intervals.json")
+ intervals=json.loads(p.read_text()) if p.exists() else []
+ intervals.append(sys.argv[sys.argv.index("--interval")+1]);p.write_text(json.dumps(intervals))
 state={"begin":"exporting","export":"exporting","seal":"sealed","restore":"restored","retire":"retiring","finish":"complete"}[phase]
 print(json.dumps({"run":{"id":"00000000-0000-4000-8000-000000000001","state":state,"rows":200,"retired_rows":200 if phase in ["retire","finish"] else 0,"export_complete":True}}))
 '''
 
 
 class RunnerTest(unittest.TestCase):
-    def run_fixture(self, root, *, allow=False, health=True, binary=FAKE):
+    def run_fixture(self, root, *, allow=False, health=True, binary=FAKE, interval=None):
         executable = root / "fake-archive"
         executable.write_text(binary)
         executable.chmod(0o700)
         settings = root / "settings.json"
-        settings.write_text(json.dumps({
+        config = {
             "binary": str(executable), "writer_config": str(root / "writer.yaml"),
             "reader_config": str(root / "reader.yaml"), "receipt_dir": str(root / "receipts"),
             "max_runtime_seconds": 30, "batch_steps": 1, "allow_retirement": allow,
             "health_gate_command": [sys.executable, "-c", "raise SystemExit(%d)" % (0 if health else 1)],
-        }))
+        }
+        if interval is not None:
+            config["batch_interval_ms"] = interval
+        settings.write_text(json.dumps(config))
         settings.chmod(0o600)
         return subprocess.run([sys.executable, str(RUNNER), "--settings", str(settings), "--execute"],
                               capture_output=True, text=True, timeout=10)
@@ -46,6 +53,24 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(json.loads((root / "phases.json").read_text()),
                              ["begin", "export", "seal", "restore"])
             self.assertEqual(json.loads(result.stdout)["run"]["state"], "restored")
+            self.assertEqual(json.loads((root / "intervals.json").read_text()),
+                             ["1000ms", "1000ms"])
+
+    def test_configured_interval_reaches_all_work_phases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.run_fixture(root, allow=True, interval=100)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads((root / "intervals.json").read_text()),
+                             ["100ms", "100ms", "100ms"])
+
+    def test_invalid_interval_refuses_before_any_command(self):
+        for interval in [0, 99, 60001, True, "100"]:
+            with self.subTest(interval=interval), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = self.run_fixture(root, interval=interval)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "phases.json").exists())
 
     def test_explicit_retirement_finishes_only_after_all_rows(self):
         with tempfile.TemporaryDirectory() as directory:
