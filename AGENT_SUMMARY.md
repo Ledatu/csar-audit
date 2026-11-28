@@ -1,3 +1,8 @@
+The qualified retention health adapter checks pending WAL count and oldest age,
+even when uploads are succeeding. Defaults64segments/120s use existing native
+metrics; absent/nonfinite observations refuse. Existing backup/disk/replica/WAL
+limits remain active. Tune archive write rate rather than bypassing protection.
+
 Archive worker cancellation now attempts its existing token-fenced Retry with a
 separate two-second cleanup context. This cannot release superseded/completed
 jobs; database failure retains lease-expiry recovery. Upstream retries are unchanged.

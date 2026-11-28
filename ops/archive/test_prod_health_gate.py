@@ -38,7 +38,7 @@ class HealthGateTest(unittest.TestCase):
         def peer(name):
             with lock:
                 clock[0] += 0.25
-                return name, {"last_archive": clock[0], "wal_bytes": 1024}
+                return name, {"last_archive": clock[0], "wal_bytes": 1024, "pending_segments": 0, "oldest_pending": 0}
 
         with mock.patch.object(self.gate, "peer", peer), mock.patch.object(
                 self.gate.time, "time", side_effect=lambda: clock[0]):
@@ -55,6 +55,33 @@ class HealthGateTest(unittest.TestCase):
         ]:
             with self.subTest(row=row), self.assertRaisesRegex(self.gate.GateFailure, expected):
                 self.gate.check_wal(row, {"max_wal_bytes": 2048}, 400)
+
+    def test_fresh_uploads_do_not_hide_old_pending_wal(self):
+        row = {"last_archive": 399, "wal_bytes": 1024, "pending_segments": 20, "oldest_pending": 100}
+        with self.assertRaisesRegex(self.gate.GateFailure, "oldest pending age"):
+            self.gate.check_wal(row, {"max_wal_bytes": 2048}, 400)
+        self.assertEqual(self.gate.CONTEXT["pending_age_seconds"], 300)
+
+    def test_pending_boundaries_and_drained_queue(self):
+        row = {"last_archive": 399, "wal_bytes": 1024, "pending_segments": 64, "oldest_pending": 280}
+        self.gate.check_wal(row, {"max_wal_bytes": 2048}, 400)
+        for changes, expected in [({"pending_segments": 65}, "segment budget"),
+                                  ({"oldest_pending": 279.9}, "oldest pending age"),
+                                  ({"oldest_pending": 401}, "oldest pending age")]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(self.gate.GateFailure, expected):
+                self.gate.check_wal(dict(row, **changes), {"max_wal_bytes": 2048}, 400)
+        for oldest in [0, 100]:
+            self.gate.check_wal(dict(row, pending_segments=0, oldest_pending=oldest),
+                                {"max_wal_bytes": 2048}, 400)
+
+    def test_missing_or_invalid_pending_metrics_refuse(self):
+        row = {"last_archive": 399, "wal_bytes": 1024, "pending_segments": 0, "oldest_pending": 0}
+        for key in ["pending_segments", "oldest_pending"]:
+            for value in [None, -1, float("nan"), float("inf"), True]:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(self.gate.GateFailure, "observation"):
+                    self.gate.check_wal(dict(row, **{key: value}), {"max_wal_bytes": 2048}, 400)
+        with self.assertRaisesRegex(self.gate.GateFailure, "observation"):
+            self.gate.check_wal(dict(row, pending_segments=0.5), {"max_wal_bytes": 2048}, 400)
 
     def test_failure_receipt_is_protected_and_excludes_raw_exception(self):
         self.gate.CONTEXT.update(wal_bytes=1024, archive_age_seconds=301)

@@ -25,6 +25,8 @@ values={line.split()[0]:float(line.split()[1]) for line in p.read_text().splitli
 row['observations']=[v for k,v in values.items() if k.startswith('app_pg_observation_success{')]
 row['backup']=max((v for k,v in values.items() if k.startswith('app_pg_full_backup_completed_timestamp_seconds{')),default=0)
 row['restore']=max((v for k,v in values.items() if k.startswith('app_pg_restore_verified_timestamp_seconds{')),default=0)
+row['pending_segments']=next((v for k,v in values.items() if k.startswith('app_pg_wal_pending_segments{')),None)
+row['oldest_pending']=next((v for k,v in values.items() if k.startswith('app_pg_wal_oldest_pending_timestamp_seconds{')),None)
 mem={l.split(':',1)[0]:l.split(':',1)[1].strip() for l in pathlib.Path('/proc/meminfo').read_text().splitlines()};row['available_memory']=int(mem['MemAvailable'].split()[0])*1024
 row['load']=os.getloadavg()[0];row['cpus']=os.cpu_count()
 mounts=json.loads(subprocess.check_output(['docker','inspect','--format','{{json .Mounts}}','csar-app-pg-prod-app-pg-1'],text=True));path=next(m['Source'] for m in mounts if m['Destination']=='/var/lib/postgresql/app');st=os.statvfs(path);row['free']=st.f_bavail*st.f_frsize;row['total']=st.f_blocks*st.f_frsize
@@ -40,6 +42,12 @@ def observe_peers():
 def check_wal(row,limits,observed_at):
  require(row['wal_bytes']<=limits['max_wal_bytes'],'WAL directory budget exceeded')
  require(0<=observed_at-row['last_archive']<=300,'WAL archive age budget exceeded')
+ pending,oldest=row.get('pending_segments'),row.get('oldest_pending')
+ require(all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in [pending,oldest]) and float(pending).is_integer(),'WAL pending observation unavailable')
+ CONTEXT.update(pending_segments=pending,oldest_pending=oldest,pending_age_seconds=observed_at-oldest if pending else 0)
+ require(pending<=limits.get('max_pending_wal_segments',64),'WAL pending segment budget exceeded')
+ if pending:
+  require(oldest>0 and 0<=observed_at-oldest<=limits.get('max_pending_wal_age_seconds',120),'WAL oldest pending age budget exceeded')
 def main():
  peers,now=observe_peers()
  CONTEXT.update(observed_at=now)

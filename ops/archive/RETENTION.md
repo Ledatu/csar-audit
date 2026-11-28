@@ -179,6 +179,16 @@ includes `release_dir` (accepted recovery-instance receipt) and `health_receipt_
 the protected directory, defaulting to `/etc/csar-audit-retention`. Peer timestamps
 are compared with observation completion time; an archive finished during the
 probe must not appear to be in the future. WAL age/size limits remain fail-closed.
+A recent successful upload does not establish that older closed segments are
+caught up. The adapter also requires finite native pending-count and oldest-pending
+observations, pauses above `max_pending_wal_segments` (default64), and refuses a
+nonempty queue older than `max_pending_wal_age_seconds` (default120). Empty queues
+ignore a residual oldest timestamp from an observation race. These checks retain
+the original WAL directory, last-success/failure, disk and replica limits. Keep
+phase budgets short enough to recheck before the operational five-minute alert;
+tune archive workers/spacing to sustainable WAL throughput, never raise limits to
+hide backlog. No recovery WAL deletion or native backup rewrite is involved.
+
 Failures retain classified metadata in mode0600 receipts without raw provider,
 Docker or SQL exception strings. The supervisor may suppress child diagnostics,
 so these receipts are the authoritative failure details.
