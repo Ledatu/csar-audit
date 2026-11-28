@@ -1,0 +1,18 @@
+[Unit]
+Description=Archive and verify one finite daily audit cohort
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+EnvironmentFile=/etc/csar-audit-retention/operator.env
+ExecStart=/usr/bin/python3 /opt/csar/audit-retention/retention-runner.py --settings /etc/csar-audit-retention/operator.json --execute --until-complete
+TimeoutStartSec=82920
+Restart=no
+MemoryMax=512M
+CPUQuota=100%
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/csar-audit-retention

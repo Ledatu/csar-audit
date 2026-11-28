@@ -213,3 +213,37 @@ from the presence of these unit templates.
 
 Run the isolated supervisor checks with
 `python3 -m unittest discover -s ops/archive -p 'test_retention_runner.py' -v`.
+
+### One finite daily activation
+
+For daily processing, use the separate `csar-audit-retention-daily.service` and
+`.timer` after qualification and the first manual retirement canary. Disable the
+old hourly/backfill timer before enabling this pair; never run both schedules.
+The example daily calendar is00:00UTC (03:00Europe/Moscow); override it for another
+installation. It has no inactive/continuous trigger. Persistent calendar catchup
+may start one missed activation when the host returns.
+
+The daily service runs the existing supervisor with `--until-complete`. It begins
+at most one cohort, freezes its database cutoff once, archives/verifies/removes
+that cohort, then exits. A prior incomplete cohort is resumed first. Completion
+never starts a second cohort within the activation, including after an uncertain
+finish response. No archive/S3 calls occur between completed daily activations;
+normal PG audit capture and its pending metadata continue. A daily30-day cutoff
+normally leaves30–31days of hot events, plus job runtime.
+
+This mode requires `allow_retirement: true`, enabled only after the existing
+production recovery/canary gates. `max_runtime_seconds` remains the per-child
+ceiling (default600s). `daily_runtime_seconds` bounds the whole activation
+(default82800s, at most23h); `daily_resume_delay_seconds` is1–60s (default15).
+Every mutating phase retains the same fresh health and data/proof checks.
+Incomplete children are reconciled against the same durable cohort before
+continuation. Health/status failure or repeated child failure without progress
+stops the job; a total deadline also leaves the same cohort for continuation.
+The daily service does not restart automatically. Report/refuse unresolved
+failures rather than treating partial progress as completed retention.
+
+Default periodic invocation behavior is unchanged. For future small daily cohorts,
+default full restoration imports only newly archived rows into the retained
+isolated target; it does not re-download previous historical cohorts. Normal
+autovacuum reuses hot-table space; do not repeat the initial bulk concurrent
+reindex or rewrite a heap as part of each daily archive.
