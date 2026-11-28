@@ -1,0 +1,17 @@
+[Unit]
+Description=Verified audit retention continuation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+EnvironmentFile=/etc/csar-audit-retention/operator.env
+ExecStart=/usr/bin/python3 /opt/csar/audit-retention/retention-runner.py --settings /etc/csar-audit-retention/operator.json --execute
+TimeoutStartSec=660
+MemoryMax=512M
+CPUQuota=100%
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/csar-audit-retention

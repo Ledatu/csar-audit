@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ledatu/csar-core/audit"
 	"github.com/ledatu/csar-core/caller"
@@ -131,7 +133,13 @@ func NewPostgres(pool *pgxpool.Pool, logger *slog.Logger) *Postgres {
 
 // Migrate applies audit schema migrations for this service.
 func (s *Postgres) Migrate(ctx context.Context) error {
-	return pgutil.RunMigrations(ctx, s.pool, "audit_service_migrations", migrations, s.logger)
+	var schema string
+	if err := s.pool.QueryRow(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
+		return err
+	}
+	steps := append([]pgutil.Migration(nil), migrations...)
+	steps = append(steps, pgutil.Migration{Name: "006_archived_event_identity", Up: strings.ReplaceAll(retirementIdentitySchema, "__SCHEMA__", pgx.Identifier{schema}.Sanitize())})
+	return pgutil.RunMigrations(ctx, s.pool, "audit_service_migrations", steps, s.logger)
 }
 
 // Event is the csar-audit query response shape. It mirrors audit.Event and adds
@@ -194,8 +202,9 @@ type ListFilter struct {
 
 // ListResult holds a page of audit events with an optional next cursor.
 type ListResult struct {
-	FilterContract string               `json:"filter_contract,omitempty"`
-	Window         *InvestigationWindow `json:"window,omitempty"`
+	StorageCoverage *StorageCoverage     `json:"storage_coverage,omitempty"`
+	FilterContract  string               `json:"filter_contract,omitempty"`
+	Window          *InvestigationWindow `json:"window,omitempty"`
 
 	Events     []Event `json:"events"`
 	NextCursor string  `json:"next_cursor,omitempty"`
@@ -222,8 +231,9 @@ type Group struct {
 
 // GroupResult is returned by the grouped investigation endpoint.
 type GroupResult struct {
-	FilterContract string               `json:"filter_contract,omitempty"`
-	Window         *InvestigationWindow `json:"window,omitempty"`
+	StorageCoverage *StorageCoverage     `json:"storage_coverage,omitempty"`
+	FilterContract  string               `json:"filter_contract,omitempty"`
+	Window          *InvestigationWindow `json:"window,omitempty"`
 
 	Groups []Group `json:"groups"`
 }
@@ -321,7 +331,22 @@ func (s *Postgres) batchInsert(ctx context.Context, events []audit.Event, receip
 	if _, err := tx.Exec(ctx, `INSERT INTO audit_events (`+columns+`)
 		SELECT `+columns+` FROM pg_temp.audit_event_batch ORDER BY id
 		ON CONFLICT (id) DO NOTHING`); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "P4001" {
+			return &EventConflictError{ID: pgErr.Detail}
+		}
 		return fmt.Errorf("insert audit batch: %w", err)
+	}
+	if restoring {
+		var archivedConflict string
+		err := tx.QueryRow(ctx, `SELECT incoming.id::text FROM pg_temp.audit_event_batch incoming JOIN audit_retired_events retired USING(id)
+ WHERE incoming.received_at IS DISTINCT FROM retired.received_at LIMIT 1`).Scan(&archivedConflict)
+		if err == nil {
+			return &EventConflictError{ID: archivedConflict}
+		}
+		if err != pgx.ErrNoRows {
+			return fmt.Errorf("verify archived restore receipt: %w", err)
+		}
 	}
 	// A separate READ COMMITTED statement also sees a concurrently committed
 	// row that caused ON CONFLICT to wait. JSONB comparison ignores key order.

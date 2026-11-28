@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -334,4 +335,35 @@ func TestQueueCompletionMismatchRollsBackCatalogue(t *testing.T) {
 		t.Fatal("failed completion advanced catalogue", err)
 	}
 	pendingCount(t, j, 2, true)
+}
+
+func TestBootstrapUUIDOrderingIsIndexable(t *testing.T) {
+	j, _ := jobsFixture(t)
+	ctx := context.Background()
+	tx, err := j.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// This tests whether the actual bootstrap queries can use UUID index order.
+	// Casting the selected id and ordering by its unqualified alias adds a Sort.
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan=off; SET LOCAL enable_bitmapscan=off`); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		query string
+		args  []any
+	}{
+		{bootstrapFirstQuery, []any{"ffffffff-ffff-ffff-ffff-ffffffffffff", 1000}},
+		{bootstrapNextQuery, []any{"00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff", 1000}},
+	}
+	for _, c := range cases {
+		var raw []byte
+		if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON,COSTS OFF) "+c.query, c.args...).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"Sort"`) || !strings.Contains(string(raw), "Index") {
+			t.Fatalf("bootstrap cannot use UUID index ordering: %s", raw)
+		}
+	}
 }

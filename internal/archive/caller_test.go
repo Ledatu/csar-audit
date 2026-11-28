@@ -45,6 +45,7 @@ func TestCallerArchiveSQLExportRestoreAndReplay(t *testing.T) {
 	j, pg := jobsFixture(t)
 	ctx := context.Background()
 	record := sample(t)[0]
+	record.Event.CreatedAt = time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Microsecond)
 	record.Event.Caller = &caller.Identity{Version: caller.Version, CallerKind: caller.Agent, CallerID: "agent:1",
 		OwnerSubject: "user:1", EffectiveSubject: "user:1", CredentialKind: caller.APIKey, CredentialID: "key:1", Assurance: caller.Verified}
 	record.Event.OperationID = "op:1"

@@ -1,0 +1,12 @@
+[Unit]
+Description=Continue verified audit retention hourly
+
+[Timer]
+OnCalendar=*-*-* *:15:00 Europe/Moscow
+RandomizedDelaySec=120
+AccuracySec=1m
+Persistent=true
+Unit=csar-audit-retention.service
+
+[Install]
+WantedBy=timers.target

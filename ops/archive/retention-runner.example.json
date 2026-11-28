@@ -1,0 +1,11 @@
+{
+  "binary": "/opt/csar/audit-retention/csar-audit-archive",
+  "writer_config": "/etc/csar-audit-retention/writer.yaml",
+  "reader_config": "/etc/csar-audit-retention/reader.yaml",
+  "source_database": "csar_audit",
+  "receipt_dir": "/var/lib/csar-audit-retention",
+  "max_runtime_seconds": 600,
+  "batch_steps": 16,
+  "allow_retirement": false,
+  "health_gate_command": ["/opt/csar/audit-retention/qualified-host-health-gate"]
+}

@@ -1,3 +1,21 @@
+## Thirty-day retention implementation (activation gated)
+
+`ops/archive/RETENTION.md` owns the finite begin/export/seal/restore/retire/finish
+operator contract. Defaults:720h minimum/hot age,200-row retirement, deletion off.
+Migration006 preserves semantic event identities after removal with DB replay and
+delete guards. Private canonicalization matches JSONB numeric/key/NULL equality;
+shared core codecs/S3/secret clients remain reused. All cohort batches must bind
+to one guarded isolated PG target, pass a final complete snapshot comparison and
+independent-reader inventory verification before removal. Removal rechecks pinned
+objects, exact IDs, timestamps and restored fingerprints. Incompatible schema,
+partial proof, corruption or lost receipts retains hot rows. A reset is allowed
+only before retirement preparation; prior target/progress metadata is retained.
+
+Operator-managed retention has receiver metrics even with server exporter off.
+Query coverage metadata/UI distinguish archived history from an empty PG result.
+Current publication/deployment/restore evidence must be consulted before claiming
+activation; this source change does not by itself archive or remove live rows.
+
 ## Uniform caller envelope compatibility — source only
 
 Pins merged Core34bbe3cf so verified caller/origin envelopes can carry bounded
