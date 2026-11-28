@@ -1,3 +1,7 @@
+Archive worker cancellation now attempts its existing token-fenced Retry with a
+separate two-second cleanup context. This cannot release superseded/completed
+jobs; database failure retains lease-expiry recovery. Upstream retries are unchanged.
+
 ## Explicit selected-date retention verification
 
 The operator keeps full-cohort restoration as its default. `plan-restore` can
