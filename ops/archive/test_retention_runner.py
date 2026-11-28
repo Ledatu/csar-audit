@@ -1,15 +1,19 @@
 """Exercise supervisor progression without PostgreSQL, cloud access or secrets."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 RUNNER = Path(__file__).with_name("retention-runner.py")
 FAKE = '''#!/usr/bin/env python3
-import json,sys,pathlib
+import json,sys,pathlib,os
+limit=int(os.environ.get("CSAR_AUDIT_RETENTION_TIMEOUT_SECONDS","0"))
+if not 1 <= limit <= 25: raise SystemExit("child lifetime exceeds fixture budget")
 p=pathlib.Path(__file__).with_name("phases.json")
 phases=json.loads(p.read_text()) if p.exists() else []
 phase=sys.argv[2];phases.append(phase);p.write_text(json.dumps(phases))
@@ -57,6 +61,12 @@ class RunnerTest(unittest.TestCase):
             result = self.run_fixture(root, health=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((root / "phases.json").exists())
+
+    def test_inherited_timeout_cannot_expand_child_budget(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+                os.environ, {"CSAR_AUDIT_RETENTION_TIMEOUT_SECONDS": "99999"}):
+            result = self.run_fixture(Path(directory))
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_invalid_success_output_is_recorded_and_stops(self):
         with tempfile.TemporaryDirectory() as directory:

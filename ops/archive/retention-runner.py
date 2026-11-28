@@ -72,9 +72,16 @@ def main():
             argv += ["--reader-config", cfg["reader_config"]]
         # Bound each child independently. A timeout is uncertain progress; the
         # next invocation reconciles durable status rather than replaying work.
+        remaining = budget - (time.monotonic() - started)
+        if remaining <= 5:
+            raise SystemExit("runtime budget exhausted before starting another phase; progress retained")
+        child_env = dict(os.environ)
+        # Container adapters must enforce this limit inside the container too:
+        # terminating a Docker client alone does not terminate its worker.
+        child_env["CSAR_AUDIT_RETENTION_TIMEOUT_SECONDS"] = str(max(1, int(remaining) - 5))
         try:
             result = subprocess.run(argv, text=True, capture_output=True,
-                                    timeout=max(1, budget - (time.monotonic() - started)))
+                                    timeout=remaining, env=child_env)
             report = None
             if result.returncode == 0:
                 try:

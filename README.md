@@ -356,6 +356,14 @@ The destination must support version receipts, version-pinned GET and conditiona
 PUT (`If-None-Match: *`). Archive identities cannot delete or expire objects.
 Object versioning is not an immutability or independent-copy guarantee by itself.
 
+Each batch writes a unique gzip NDJSON object and a small manifest, rather than
+another complete database snapshot. Versioning retains previous contents when
+the same object key is overwritten; it does not copy the bucket on every upload.
+The uploader uses create-only conditional writes, so a retry verifies existing
+bytes/versions instead of overwriting them. Reads and verification add requests,
+not stored copies. With no lifecycle expiry, storage grows with new archived
+events; noncurrent-version bytes should be monitored separately from live data.
+
 Migration 004 adds nullable `received_at` without backfilling old history, then
 sets its default for future inserts. Exact replay keeps the first receipt. Old
 NULL values are explicitly unknown in archives; they are never fabricated.
@@ -368,8 +376,11 @@ It does not import a database, expose a public archive endpoint or authorize del
 
 A transaction-local insert trigger adds each committed event to a durable pending
 queue, including inserts from older ingest images and COPY writers. Exact replay
-and rollback do not increment its counters. Known receipts become eligible after
-one hour; historical NULL receipts are immediately eligible. Selection first
+and rollback do not increment its counters. The configured eligibility age now
+defaults to720h and applies to the later of occurrence and known receipt time;
+historical NULL receipts use occurrence time without inventing a receipt.
+Previously active legacy queues require explicit age/queue reconciliation.
+Selection first
 materializes at most200 eligible queue IDs through an ordered partial index, then
 fetches payloads and applies the existing32MiB budget. It never anti-joins the
 entire retained event table to find the next batch.
@@ -482,9 +493,10 @@ reader has read/version-list access. `ops/archive/bucket-policy.template.json`
 denies insecure requests, unconditional PUT and history deletion. Substitute only
 the exact reviewed bucket/account IDs; it is not an apply script for other buckets.
 Conditional writes follow the [provider policy contract](https://yandex.cloud/en/docs/storage/concepts/policy).
-Real credentials remain outside the repository and have not been distributed to
-production. The independent copy, clone capacity, pooler and compatible-image
-rollout checks remain open. Keep hot history throughout those checks.
+Real credentials remain outside the repository in protected operator storage.
+Activation requires current independent recovery, clone capacity, pooler and
+compatible-image rollout receipts. Provisioning or an earlier synthetic preflight
+does not establish those gates. Keep hot history until they pass.
 
 The container image includes `/usr/local/bin/csar-audit-archive`. Use
 `--entrypoint csar-audit-archive` for an operator invocation; the default entrypoint
