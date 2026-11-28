@@ -119,6 +119,11 @@ func (j *Jobs) BeginRun(ctx context.Context, window time.Duration) (string, erro
 	return id, err
 }
 
+// Partition by job ownership so both existing partial queue indexes remain
+// usable. Checking ready work alone would miss an eligible in-flight batch.
+const retentionPendingComplete = `NOT EXISTS(SELECT 1 FROM audit_archive_pending WHERE job_id IS NULL AND eligible_at<r.cutoff+make_interval(secs=>r.minimum_age_seconds))
+ AND NOT EXISTS(SELECT 1 FROM audit_archive_pending WHERE job_id IS NOT NULL AND eligible_at<r.cutoff+make_interval(secs=>r.minimum_age_seconds))`
+
 func (j *Jobs) RunStatus(ctx context.Context, id string) (*RetentionRun, error) {
 	r := &RetentionRun{ID: id, RestoreScope: FullRestoreScope}
 	var selectedInstalled bool
@@ -130,7 +135,7 @@ func (j *Jobs) RunStatus(ctx context.Context, id string) (*RetentionRun, error) 
  (COALESCE(sealed_rows,(SELECT coalesce(sum(j.rows),0) FROM audit_retention_run_jobs m JOIN audit_archive_jobs j ON j.id=m.job_id WHERE m.run_id=r.id))),
  (SELECT count(*) FROM audit_retention_run_jobs WHERE run_id=r.id AND restored_at IS NOT NULL),
  (SELECT complete FROM audit_archive_queue_state WHERE singleton)
- AND NOT EXISTS(SELECT 1 FROM audit_archive_pending WHERE eligible_at<r.cutoff+make_interval(secs=>r.minimum_age_seconds))
+ AND ` + retentionPendingComplete + `
  AND NOT EXISTS(SELECT 1 FROM audit_retention_run_jobs m JOIN audit_archive_jobs j ON j.id=m.job_id WHERE m.run_id=r.id AND j.state!='catalogued')`
 	fields := []any{&r.Cutoff, &r.State, &r.RetiredRows, &r.Jobs, &r.Rows, &r.RestoredJobs, &r.ExportComplete}
 	if selectedInstalled {
@@ -153,7 +158,7 @@ func (j *Jobs) SealRun(ctx context.Context, id string) error {
 		}
 		var ready bool
 		if err := tx.QueryRow(ctx, `SELECT (SELECT complete FROM audit_archive_queue_state WHERE singleton)
- AND NOT EXISTS(SELECT 1 FROM audit_archive_pending WHERE eligible_at<r.cutoff+make_interval(secs=>r.minimum_age_seconds))
+ AND `+retentionPendingComplete+`
  AND NOT EXISTS(SELECT 1 FROM audit_retention_run_jobs m JOIN audit_archive_jobs j ON j.id=m.job_id WHERE m.run_id=r.id AND j.state!='catalogued')
  FROM audit_retention_runs r WHERE id=$1 AND state='exporting' FOR UPDATE`, id).Scan(&ready); err != nil {
 			return err
