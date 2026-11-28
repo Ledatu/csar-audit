@@ -36,8 +36,12 @@ func (w *Worker) Tick(ctx context.Context) (bool, error) {
 		}
 	}
 	if err != nil {
-		// Failure/cancellation may prevent releasing a lease; expiry permits replay.
-		_ = w.Jobs.Retry(ctx, job)
+		// Use a separate bounded cleanup budget after cancellation. Retry remains
+		// fenced by this exact live token; a completed/superseded job is untouched.
+		// If the database is unavailable, normal lease expiry still permits replay.
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = w.Jobs.Retry(cleanup, job)
+		stop()
 		return true, err
 	}
 	return true, nil
