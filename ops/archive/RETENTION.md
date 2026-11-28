@@ -143,6 +143,17 @@ and retirement batches. It defaults to 1000ms and accepts integer values from 10
 through 60000ms. Tune it only from measured live latency/WAL/replica/disk budgets;
 it preserves the 200-row bound, proof requirements and disabled-removal default.
 
+`prod-health-gate.py` is the adapter for the qualified three-node application-PG
+installation, not a generic installation default. Its protected deployment JSON
+includes `release_dir` (accepted recovery-instance receipt) and `health_receipt_dir`
+(existing mode0700 receipt directory). `CSAR_AUDIT_RETENTION_CONFIG_ROOT` selects
+the protected directory, defaulting to `/etc/csar-audit-retention`. Peer timestamps
+are compared with observation completion time; an archive finished during the
+probe must not appear to be in the future. WAL age/size limits remain fail-closed.
+Failures retain classified metadata in mode0600 receipts without raw provider,
+Docker or SQL exception strings. The supervisor may suppress child diagnostics,
+so these receipts are the authoritative failure details.
+
 Each child receives `CSAR_AUDIT_RETENTION_TIMEOUT_SECONDS`, derived from the
 remaining invocation budget with a shutdown margin. Container adapters must
 enforce it inside the container (for example with `timeout` and an init process).
