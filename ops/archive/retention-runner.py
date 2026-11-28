@@ -34,8 +34,11 @@ def main():
         parser.error("receipt directory must be mode0700")
     budget = int(cfg.get("max_runtime_seconds", 600))
     steps = int(cfg.get("batch_steps", 16))
+    interval = cfg.get("batch_interval_ms", 1000)
     if not 30 <= budget <= 3600 or not 1 <= steps <= 1000:
         parser.error("runtime or batch budget outside bounds")
+    if type(interval) is not int or not 100 <= interval <= 60000:
+        parser.error("batch interval must be an integer between 100 and 60000 milliseconds")
     started = time.monotonic()
     lock = (directory / "runner.lock").open("a")
     try:
@@ -67,7 +70,7 @@ def main():
                 raise SystemExit("host health gate refused progress; hot history preserved")
             argv += ["--execute"]
         if phase in ["export", "restore", "retire"]:
-            argv += ["--max-steps", str(steps)]
+            argv += ["--max-steps", str(steps), "--interval", str(interval) + "ms"]
         if phase in ["restore", "retire"]:
             argv += ["--reader-config", cfg["reader_config"]]
         # Bound each child independently. A timeout is uncertain progress; the

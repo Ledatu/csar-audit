@@ -138,6 +138,11 @@ command must verify the execution packet's actual latency, replica/WAL, broker,
 backup and disk budgets before each mutating phase. Absence or failure refuses
 progress. A nonblocking host lock prevents duplicate supervisors.
 
+`batch_interval_ms` controls the CLI's existing spacing between export, restore
+and retirement batches. It defaults to 1000ms and accepts integer values from 100
+through 60000ms. Tune it only from measured live latency/WAL/replica/disk budgets;
+it preserves the 200-row bound, proof requirements and disabled-removal default.
+
 Each child receives `CSAR_AUDIT_RETENTION_TIMEOUT_SECONDS`, derived from the
 remaining invocation budget with a shutdown margin. Container adapters must
 enforce it inside the container (for example with `timeout` and an init process).
