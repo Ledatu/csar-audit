@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/ledatu/csar-core/s3store"
+	"github.com/ledatu/csar-core/storage"
 )
 
 // S3Objects adapts the shared client; no separate credentials or S3 implementation.
@@ -24,4 +25,8 @@ func (o S3Objects) Put(ctx context.Context, key string, body io.ReadSeeker, size
 }
 func (o S3Objects) Open(ctx context.Context, key, version string, maxBytes int64) (io.ReadCloser, error) {
 	return o.Client.OpenVersion(ctx, key, version, maxBytes)
+}
+
+func (o S3Objects) Inspect(ctx context.Context, key string) (storage.ObjectRef, error) {
+	return o.Client.StatStreamObject(ctx, key)
 }

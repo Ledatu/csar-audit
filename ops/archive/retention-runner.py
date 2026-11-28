@@ -28,6 +28,13 @@ def main():
     cfg = json.loads(args.settings.read_text())
     if not isinstance(cfg.get("allow_retirement", False), bool):
         parser.error("allow_retirement must be an explicit boolean")
+    scope = cfg.get("restore_scope", "full")
+    dates = cfg.get("restore_dates", "auto")
+    if scope not in ["full", "selected_dates"]:
+        parser.error("restore_scope must be full or selected_dates")
+    if dates != "auto" and (not isinstance(dates, list) or not 1 <= len(dates) <= 7
+                             or not all(isinstance(v, str) and len(v) == 10 for v in dates)):
+        parser.error("restore_dates must be auto or a list of up to seven UTC dates")
     directory = Path(cfg["receipt_dir"])
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.stat().st_mode & 0o077:
@@ -39,6 +46,9 @@ def main():
         parser.error("runtime or batch budget outside bounds")
     if type(interval) is not int or not 100 <= interval <= 60000:
         parser.error("batch interval must be an integer between 100 and 60000 milliseconds")
+    workers = cfg.get("workers", 1)
+    if type(workers) is not int or not 1 <= workers <= 4:
+        parser.error("workers must be an integer between one and four")
     started = time.monotonic()
     lock = (directory / "runner.lock").open("a")
     try:
@@ -71,8 +81,12 @@ def main():
             argv += ["--execute"]
         if phase in ["export", "restore", "retire"]:
             argv += ["--max-steps", str(steps), "--interval", str(interval) + "ms"]
+        if phase in ["export", "restore"]:
+            argv += ["--workers", str(workers)]
         if phase in ["restore", "retire"]:
             argv += ["--reader-config", cfg["reader_config"]]
+        if phase == "plan-restore":
+            argv += ["--restore-dates", dates if dates == "auto" else ",".join(dates)]
         # Bound each child independently. A timeout is uncertain progress; the
         # next invocation reconciles durable status rather than replaying work.
         remaining = budget - (time.monotonic() - started)
@@ -116,7 +130,12 @@ def main():
     if run["state"] == "complete":
         run = command("begin")
         run_id = run["id"]
+    if run.get("restore_scope", "full") not in ["full", scope]:
+        raise SystemExit("durable restore scope differs from explicit supervisor configuration")
     while time.monotonic() - started < budget - 5:
+        if (run["state"] == "sealed" and scope == "selected_dates"
+                and run.get("restore_scope", "full") == "full" and run["rows"] > 0):
+            run = command("plan-restore")
         phase = next_phase(run["state"], cfg.get("allow_retirement", False))
         if phase is None:
             break

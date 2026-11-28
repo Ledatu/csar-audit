@@ -21,13 +21,21 @@ if phase in ["export","restore","retire"]:
  p=p.with_name("intervals.json")
  intervals=json.loads(p.read_text()) if p.exists() else []
  intervals.append(sys.argv[sys.argv.index("--interval")+1]);p.write_text(json.dumps(intervals))
-state={"begin":"exporting","export":"exporting","seal":"sealed","restore":"restored","retire":"retiring","finish":"complete"}[phase]
-print(json.dumps({"run":{"id":"00000000-0000-4000-8000-000000000001","state":state,"rows":200,"retired_rows":200 if phase in ["retire","finish"] else 0,"export_complete":True}}))
+if phase in ["export","restore"]:
+ p=p.with_name("workers.json")
+ workers=json.loads(p.read_text()) if p.exists() else []
+ workers.append(sys.argv[sys.argv.index("--workers")+1]);p.write_text(json.dumps(workers))
+state={"begin":"exporting","export":"exporting","seal":"sealed","restore":"restored","retire":"retiring","finish":"complete","plan-restore":"sealed"}[phase]
+scope=pathlib.Path(__file__).with_name("scope.txt")
+if phase=="plan-restore":
+ scope.write_text("selected_dates")
+ pathlib.Path(__file__).with_name("dates.txt").write_text(sys.argv[sys.argv.index("--restore-dates")+1])
+print(json.dumps({"run":{"id":"00000000-0000-4000-8000-000000000001","state":state,"rows":200,"retired_rows":200 if phase in ["retire","finish"] else 0,"export_complete":True,"restore_scope":scope.read_text() if scope.exists() else "full"}}))
 '''
 
 
 class RunnerTest(unittest.TestCase):
-    def run_fixture(self, root, *, allow=False, health=True, binary=FAKE, interval=None):
+    def run_fixture(self, root, *, allow=False, health=True, binary=FAKE, interval=None, scope=None, dates="auto", workers=None):
         executable = root / "fake-archive"
         executable.write_text(binary)
         executable.chmod(0o700)
@@ -40,6 +48,11 @@ class RunnerTest(unittest.TestCase):
         }
         if interval is not None:
             config["batch_interval_ms"] = interval
+        if workers is not None:
+            config["workers"] = workers
+        if scope is not None:
+            config["restore_scope"] = scope
+            config["restore_dates"] = dates
         settings.write_text(json.dumps(config))
         settings.chmod(0o600)
         return subprocess.run([sys.executable, str(RUNNER), "--settings", str(settings), "--execute"],
@@ -55,6 +68,21 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)["run"]["state"], "restored")
             self.assertEqual(json.loads((root / "intervals.json").read_text()),
                              ["1000ms", "1000ms"])
+
+    def test_worker_limit_is_opt_in_and_validated(self):
+        for workers in [None, 4]:
+            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = self.run_fixture(root, workers=workers)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads((root / "workers.json").read_text()),
+                                 [str(workers or 1)] * 2)
+        for workers in [0, 5, True, "4"]:
+            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = self.run_fixture(root, workers=workers)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "phases.json").exists())
 
     def test_configured_interval_reaches_all_work_phases(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -79,6 +107,23 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads((root / "phases.json").read_text()),
                              ["begin", "export", "seal", "restore", "retire", "finish"])
+
+    def test_selected_dates_require_explicit_plan_before_restore(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            result=self.run_fixture(root,scope="selected_dates",dates=["2026-01-01","2026-01-03"])
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads((root/"phases.json").read_text()),
+                             ["begin","export","seal","plan-restore","restore"])
+            self.assertEqual((root/"dates.txt").read_text(),"2026-01-01,2026-01-03")
+            self.assertEqual(json.loads(result.stdout)["run"]["restore_scope"],"selected_dates")
+
+    def test_unknown_restore_policy_refuses_before_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            result=self.run_fixture(root,scope="unverified")
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse((root/"phases.json").exists())
 
     def test_failed_health_gate_prevents_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
