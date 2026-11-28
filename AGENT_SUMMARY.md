@@ -1,5 +1,7 @@
-Retention status/sealing partition pending eligibility by nullable job ownership,
-so existing ready/job partial indexes cover both unassigned and in-flight work.
+Retention status/sealing read the first ready timestamp before comparing the
+cohort-row cutoff, and separately check assigned work through its partial index.
+This avoids a correlated range choosing a full scan of recent pending history.
+Existing ready/job indexes cover both unassigned and in-flight work.
 Finished exports do not require scanning all recent pending rows on every scrape.
 The proof, cutoff and bootstrap conditions remain unchanged; no extra index.
 

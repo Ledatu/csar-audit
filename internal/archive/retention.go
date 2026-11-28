@@ -119,9 +119,12 @@ func (j *Jobs) BeginRun(ctx context.Context, window time.Duration) (string, erro
 	return id, err
 }
 
-// Partition by job ownership so both existing partial queue indexes remain
-// usable. Checking ready work alone would miss an eligible in-flight batch.
-const retentionPendingComplete = `NOT EXISTS(SELECT 1 FROM audit_archive_pending WHERE job_id IS NULL AND eligible_at<r.cutoff+make_interval(secs=>r.minimum_age_seconds))
+// Inspect the first ready timestamp before comparing the correlated cutoff:
+// an EXISTS range with a cohort-row cutoff can choose a scan of recent history.
+// Assigned work must also be checked, through the existing partial job index.
+const retentionPendingComplete = `NOT EXISTS(SELECT 1 FROM
+ (SELECT eligible_at FROM audit_archive_pending WHERE job_id IS NULL ORDER BY eligible_at,event_id LIMIT 1) ready
+ WHERE ready.eligible_at<r.cutoff+make_interval(secs=>r.minimum_age_seconds))
  AND NOT EXISTS(SELECT 1 FROM audit_archive_pending WHERE job_id IS NOT NULL AND eligible_at<r.cutoff+make_interval(secs=>r.minimum_age_seconds))`
 
 func (j *Jobs) RunStatus(ctx context.Context, id string) (*RetentionRun, error) {
