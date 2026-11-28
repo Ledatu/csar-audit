@@ -136,8 +136,13 @@ func run(sf *configload.SourceFlags, otlpEndpoint string, otlpInsecure bool, log
 
 	appCtx, appCancel := context.WithCancel(context.Background())
 	defer appCancel()
+	if pool != nil {
+		if err := (&archive.Jobs{Pool: pool}).RegisterRetentionMetrics(reg); err != nil {
+			return err
+		}
+	}
 	if cfg.Archive.Enabled {
-		jobs := &archive.Jobs{Pool: pool}
+		jobs := &archive.Jobs{Pool: pool, MinimumAge: cfg.Archive.MinimumAge.Std(), BatchSize: cfg.Archive.Retirement.BatchSize}
 		if err := jobs.Migrate(ctx); err != nil {
 			return fmt.Errorf("archive metadata migration: %w", err)
 		}

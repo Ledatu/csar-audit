@@ -67,18 +67,20 @@ func (w *Worker) Run(ctx context.Context, logger *slog.Logger) {
 }
 
 type archiveCollector struct {
-	jobs                           *Jobs
-	count, age, success, bootstrap *prometheus.Desc
+	jobs                                       *Jobs
+	count, age, success, bootstrap, minimumAge *prometheus.Desc
 }
 
 func (j *Jobs) RegisterMetrics(registry prometheus.Registerer) error {
 	return registry.Register(&archiveCollector{jobs: j,
-		count:     prometheus.NewDesc("audit_archive_pending_events", "Discovered hot events not covered by a verified manifest; complete history only after bootstrap", nil, nil),
-		age:       prometheus.NewDesc("audit_archive_oldest_age_seconds", "Oldest unarchived receipt age; historical events fall back to occurred time", nil, nil),
-		success:   prometheus.NewDesc("audit_archive_scrape_success", "Whether bounded archive metrics query succeeded", nil, nil),
-		bootstrap: prometheus.NewDesc("audit_archive_bootstrap_complete", "Whether all pre-trigger hot history has been reconciled", nil, nil)})
+		minimumAge: prometheus.NewDesc("audit_archive_minimum_age_seconds", "Configured age before an event becomes archive eligible", nil, nil),
+		count:      prometheus.NewDesc("audit_archive_pending_events", "Discovered hot events not covered by a verified manifest; complete history only after bootstrap", nil, nil),
+		age:        prometheus.NewDesc("audit_archive_oldest_age_seconds", "Oldest unarchived receipt age; historical events fall back to occurred time", nil, nil),
+		success:    prometheus.NewDesc("audit_archive_scrape_success", "Whether bounded archive metrics query succeeded", nil, nil),
+		bootstrap:  prometheus.NewDesc("audit_archive_bootstrap_complete", "Whether all pre-trigger hot history has been reconciled", nil, nil)})
 }
 func (c *archiveCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.minimumAge
 	ch <- c.count
 	ch <- c.age
 	ch <- c.success
@@ -88,9 +90,9 @@ func (c *archiveCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var count int64
-	var age float64
+	var age, minimumAge float64
 	var complete bool
-	err := c.jobs.Pool.QueryRow(ctx, pendingMetricsQuery).Scan(&count, &age, &complete)
+	err := c.jobs.Pool.QueryRow(ctx, pendingMetricsQuery+`,(SELECT minimum_age_seconds FROM audit_archive_policy WHERE singleton)`).Scan(&count, &age, &complete, &minimumAge)
 	if err != nil {
 		ch <- prometheus.MustNewConstMetric(c.success, prometheus.GaugeValue, 0)
 		return
@@ -99,6 +101,7 @@ func (c *archiveCollector) Collect(ch chan<- prometheus.Metric) {
 	if complete {
 		bootstrap = 1
 	}
+	ch <- prometheus.MustNewConstMetric(c.minimumAge, prometheus.GaugeValue, minimumAge)
 	ch <- prometheus.MustNewConstMetric(c.bootstrap, prometheus.GaugeValue, bootstrap)
 	ch <- prometheus.MustNewConstMetric(c.success, prometheus.GaugeValue, 1)
 	ch <- prometheus.MustNewConstMetric(c.count, prometheus.GaugeValue, float64(count))

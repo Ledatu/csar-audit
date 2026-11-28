@@ -424,8 +424,8 @@ before VACUUM, falling to0.081ms after cleanup. Its timing evidence preceded the
 explicit settings; it does not measure production autovacuum scheduling. Synthetic scale timings do not prove production
 TLS/grants, HA, concurrent workload headroom or all-node rollout.
 
-All hot rows remain. Membership foreign keys currently prevent deletion of planned
-or archived rows. This is not the final partition-retirement schema. A complete hourly
+Export alone leaves all hot rows in place. Initial membership foreign keys prevent
+removal until the verified retirement operator explicitly replaces that guard. A complete hourly
 job is not a sealed-partition proof. Automatic manifest discovery/catalog rebuild,
 cold-query authorization, partitioning,
 independent-copy evidence and retention/expiry remain activation/next-stage work.
@@ -521,3 +521,12 @@ conditional upload preserves prior destination versions. Reports/errors contain
 metadata and stage labels, never event payloads or credentials. This command has
 no database, broker, runtime bootstrap, deletion or activation behavior. Automatic
 replication scheduling and bulk manifest discovery/rebuild remain separate work.
+## Thirty-day retention operator
+
+See [the retention runbook](ops/archive/RETENTION.md). Retirement is separately
+controlled and defaults off. A finite cohort must be completely restored and
+compared in one isolated PostgreSQL snapshot before its first hot row is removed.
+The operator retains compact event identities for exact replay/conflict handling,
+publishes independently readable S3 inventory, preserves recent/late-received
+history and reports the storage boundary through query metadata. Export alone
+never authorizes deletion. Source support does not imply production activation.

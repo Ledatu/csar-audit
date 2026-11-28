@@ -9,6 +9,8 @@ import (
 )
 
 const bootstrapBatch = 1000
+const bootstrapFirstQuery = `SELECT e.id::text FROM audit_events e WHERE e.id<=$1::uuid ORDER BY e.id LIMIT $2`
+const bootstrapNextQuery = `SELECT e.id::text FROM audit_events e WHERE e.id>$1::uuid AND e.id<=$2::uuid ORDER BY e.id LIMIT $3`
 
 // Trigger functions run with their owner's rights so INSERT-only legacy writers
 // can keep ingesting. The migration substitutes a quoted, trusted schema and
@@ -16,6 +18,8 @@ const bootstrapBatch = 1000
 const queueSchema = `
 SET LOCAL lock_timeout='3s';
 LOCK TABLE audit_events IN SHARE ROW EXCLUSIVE MODE;
+CREATE TABLE IF NOT EXISTS audit_archive_policy(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),minimum_age_seconds double precision NOT NULL CHECK(minimum_age_seconds>0));
+INSERT INTO audit_archive_policy VALUES(true,3600) ON CONFLICT DO NOTHING;
 CREATE TABLE audit_archive_pending (
  event_id uuid PRIMARY KEY REFERENCES audit_events(id) ON DELETE RESTRICT,
  eligible_at timestamptz NOT NULL, oldest_at timestamptz NOT NULL,
@@ -38,7 +42,7 @@ CREATE FUNCTION audit_archive_capture_events() RETURNS trigger
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,__SCHEMA__,pg_temp AS $$
 BEGIN
  INSERT INTO audit_archive_pending(event_id,eligible_at,oldest_at)
- SELECT id,COALESCE(received_at+interval '1 hour','-infinity'::timestamptz),COALESCE(received_at,created_at)
+ SELECT id,GREATEST(created_at,COALESCE(received_at,created_at))+make_interval(secs=>(SELECT minimum_age_seconds FROM audit_archive_policy WHERE singleton)),GREATEST(created_at,COALESCE(received_at,created_at))
  FROM inserted_events ORDER BY id ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
@@ -49,8 +53,8 @@ CREATE FUNCTION audit_archive_refresh_receipt() RETURNS trigger
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,__SCHEMA__,pg_temp AS $$
 BEGIN
  UPDATE audit_archive_pending SET
- eligible_at=COALESCE(NEW.received_at+interval '1 hour','-infinity'::timestamptz),
- oldest_at=COALESCE(NEW.received_at,NEW.created_at) WHERE event_id=NEW.id;
+ eligible_at=GREATEST(NEW.created_at,COALESCE(NEW.received_at,NEW.created_at))+make_interval(secs=>(SELECT minimum_age_seconds FROM audit_archive_policy WHERE singleton)),
+ oldest_at=GREATEST(NEW.created_at,COALESCE(NEW.received_at,NEW.created_at)) WHERE event_id=NEW.id;
  RETURN NULL;
 END $$;
 CREATE TRIGGER audit_archive_refresh_receipt AFTER UPDATE OF received_at,created_at ON audit_events
@@ -121,10 +125,10 @@ func (j *Jobs) Backfill(ctx context.Context) (bool, error) {
 		if err := tx.QueryRow(ctx, `SELECT cursor_id::text,upper_id::text,complete FROM audit_archive_queue_state WHERE singleton FOR UPDATE`).Scan(&cursor, &upper, &complete); err != nil || complete {
 			return err
 		}
-		query := `SELECT id::text FROM audit_events WHERE id<=$1::uuid ORDER BY id LIMIT $2`
+		query := bootstrapFirstQuery
 		args := []any{upper, bootstrapBatch}
 		if cursor != nil {
-			query = `SELECT id::text FROM audit_events WHERE id>$1::uuid AND id<=$2::uuid ORDER BY id LIMIT $3`
+			query = bootstrapNextQuery
 			args = []any{cursor, upper, bootstrapBatch}
 		}
 		rows, err := tx.Query(ctx, query, args...)
@@ -138,7 +142,7 @@ func (j *Jobs) Backfill(ctx context.Context) (bool, error) {
 		progress = len(ids) > 0
 		if progress {
 			if _, err := tx.Exec(ctx, `INSERT INTO audit_archive_pending(event_id,eligible_at,oldest_at,job_id)
- SELECT e.id,COALESCE(e.received_at+interval '1 hour','-infinity'::timestamptz),COALESCE(e.received_at,e.created_at),m.job_id
+ SELECT e.id,GREATEST(e.created_at,COALESCE(e.received_at,e.created_at))+make_interval(secs=>(SELECT minimum_age_seconds FROM audit_archive_policy WHERE singleton)),GREATEST(e.created_at,COALESCE(e.received_at,e.created_at)),m.job_id
  FROM unnest($1::uuid[]) selected(id) JOIN audit_events e ON e.id=selected.id
  LEFT JOIN audit_archive_members m ON m.event_id=e.id LEFT JOIN audit_archive_jobs j ON j.id=m.job_id
  WHERE j.state IS DISTINCT FROM 'catalogued' ORDER BY e.id ON CONFLICT DO NOTHING`, ids); err != nil {
@@ -159,7 +163,7 @@ const pendingMetricsQuery = `SELECT
 
 const candidateQuery = `WITH selected AS MATERIALIZED (
  SELECT event_id,eligible_at FROM audit_archive_pending WHERE job_id IS NULL
- AND eligible_at<=statement_timestamp() ORDER BY eligible_at,event_id LIMIT 200
+ AND eligible_at<COALESCE((SELECT cutoff+make_interval(secs=>(SELECT minimum_age_seconds FROM audit_archive_policy WHERE singleton)) FROM audit_retention_runs WHERE id=NULLIF($2,'')::uuid),statement_timestamp()) ORDER BY eligible_at,event_id LIMIT $3
 ), candidates AS MATERIALIZED (
  SELECT e.id,s.eligible_at,6::bigint*octet_length(to_jsonb(e)::text)+1024 AS budget
  FROM selected s JOIN audit_events e ON e.id=s.event_id

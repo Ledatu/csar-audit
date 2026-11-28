@@ -16,7 +16,12 @@ const archiveDBTimeout = 15 * time.Second
 
 var ErrArchiveLeaseLost = errors.New("archive job lease lost")
 
-type Jobs struct{ Pool *pgxpool.Pool }
+type Jobs struct {
+	Pool       *pgxpool.Pool
+	MinimumAge time.Duration
+	BatchSize  int
+	RunID      string
+}
 type Job struct {
 	ID, Environment, Token, Coverage string
 	PlannedAt                        time.Time
@@ -24,7 +29,7 @@ type Job struct {
 }
 
 // Migrate creates metadata only. Membership protects hot rows from accidental
-// deletion; a future partition-retirement migration needs a separate proof.
+// deletion until the separate full-restore retirement gate replaces that FK.
 func (j *Jobs) Migrate(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, archiveDBTimeout)
 	defer cancel()
@@ -56,7 +61,10 @@ CREATE INDEX IF NOT EXISTS audit_archive_members_job ON audit_archive_members(jo
 		if err != nil {
 			return err
 		}
-		return migrateQueue(ctx, tx)
+		if err := migrateQueue(ctx, tx); err != nil {
+			return err
+		}
+		return j.migrateRetention(ctx, tx)
 	})
 }
 
@@ -84,16 +92,40 @@ func (j *Jobs) Claim(ctx context.Context, environment string) (*Job, error) {
 		if active {
 			return nil
 		}
+		runID := j.RunID
+		if runID == "" && j.MinimumAge >= 30*24*time.Hour {
+			if err := tx.QueryRow(ctx, `SELECT id::text FROM audit_retention_runs WHERE state='exporting'`).Scan(&runID); errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+		}
+		if runID != "" {
+			var exporting bool
+			if err := tx.QueryRow(ctx, `SELECT state='exporting' FROM audit_retention_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&exporting); err != nil {
+				return err
+			}
+			if !exporting {
+				return errors.New("retention run is not exporting")
+			}
+		}
 		candidate := &Job{Token: uuid.NewString()}
 		err := tx.QueryRow(ctx, `SELECT id::text,environment,planned_at,rows,coverage_sha256 FROM audit_archive_jobs
- WHERE state='planned' AND next_attempt<=clock_timestamp() ORDER BY planned_at,id FOR UPDATE LIMIT 1`).Scan(&candidate.ID, &candidate.Environment, &candidate.PlannedAt, &candidate.Rows, &candidate.Coverage)
+ WHERE state='planned' AND next_attempt<=clock_timestamp() AND ($1='' OR EXISTS(SELECT 1 FROM audit_retention_run_jobs r WHERE r.job_id=audit_archive_jobs.id AND r.run_id=NULLIF($1,'')::uuid)) ORDER BY planned_at,id FOR UPDATE LIMIT 1`, runID).Scan(&candidate.ID, &candidate.Environment, &candidate.PlannedAt, &candidate.Rows, &candidate.Coverage)
 		switch {
 		case err == nil:
 			if candidate.Environment != environment {
 				return errors.New("pending archive job belongs to another environment")
 			}
 		case errors.Is(err, pgx.ErrNoRows):
-			rows, err := tx.Query(ctx, candidateQuery, MaxChunkBytes)
+			batchSize := j.BatchSize
+			if batchSize == 0 {
+				batchSize = 200
+			}
+			if batchSize < 1 || batchSize > 200 {
+				return errors.New("archive batch size outside bounds")
+			}
+			rows, err := tx.Query(ctx, candidateQuery, MaxChunkBytes, runID, batchSize)
 			if err != nil {
 				return err
 			}
@@ -103,7 +135,7 @@ func (j *Jobs) Claim(ctx context.Context, environment string) (*Job, error) {
 			}
 			if len(records) == 0 {
 				var eligible bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM audit_archive_pending WHERE job_id IS NULL AND eligible_at<=statement_timestamp())`).Scan(&eligible); err != nil {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM audit_archive_pending WHERE job_id IS NULL AND eligible_at<COALESCE((SELECT cutoff+make_interval(secs=>minimum_age_seconds) FROM audit_retention_runs WHERE id=NULLIF($1,'')::uuid),statement_timestamp()))`, runID).Scan(&eligible); err != nil {
 					return err
 				}
 				if eligible {
@@ -139,18 +171,25 @@ func (j *Jobs) Claim(ctx context.Context, environment string) (*Job, error) {
 			if err := tx.QueryRow(ctx, `INSERT INTO audit_archive_jobs(id,environment,rows,coverage_sha256) VALUES($1,$2,$3,$4) RETURNING planned_at`, candidate.ID, environment, candidate.Rows, candidate.Coverage).Scan(&candidate.PlannedAt); err != nil {
 				return err
 			}
-			for i := range selected {
-				record := &selected[i]
-				if _, err := tx.Exec(ctx, `INSERT INTO audit_archive_members(event_id,job_id) VALUES($1,$2)`, record.Event.ID, candidate.ID); err != nil {
+			if runID != "" {
+				if _, err := tx.Exec(ctx, `INSERT INTO audit_retention_run_jobs(run_id,job_id) VALUES($1,$2)`, runID, candidate.ID); err != nil {
 					return err
 				}
 			}
+			selectedIDs := make([]string, len(selected))
+			for i := range selected {
+				selectedIDs[i] = selected[i].Event.ID
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO audit_archive_members(event_id,job_id) SELECT id,$2::uuid FROM unnest($1::uuid[]) picked(id) ORDER BY id`, selectedIDs, candidate.ID); err != nil {
+				return err
+			}
+
 		default:
 			return err
 		}
 		// Pre-queue planned jobs may be retried before bootstrap reaches their IDs.
 		if _, err := tx.Exec(ctx, `INSERT INTO audit_archive_pending(event_id,eligible_at,oldest_at,job_id)
- SELECT e.id,COALESCE(e.received_at+interval '1 hour','-infinity'::timestamptz),COALESCE(e.received_at,e.created_at),m.job_id
+ SELECT e.id,GREATEST(e.created_at,COALESCE(e.received_at,e.created_at))+make_interval(secs=>(SELECT minimum_age_seconds FROM audit_archive_policy WHERE singleton)),GREATEST(e.created_at,COALESCE(e.received_at,e.created_at)),m.job_id
  FROM audit_archive_members m JOIN audit_events e ON e.id=m.event_id WHERE m.job_id=$1
  ORDER BY e.id ON CONFLICT(event_id) DO UPDATE SET job_id=EXCLUDED.job_id`, candidate.ID); err != nil {
 			return err

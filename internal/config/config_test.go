@@ -115,3 +115,25 @@ func TestIngestOnlyRequiresExplicitChoiceAndDisablesArchive(t *testing.T) {
 		})
 	}
 }
+
+func TestRetentionPolicySafety(t *testing.T) {
+	prefix := "database:\n  dsn: postgres://audit\nrabbitmq:\n  url: amqp://audit\n"
+	for _, tail := range []string{
+		"archive:\n  minimum_age: 719h\n",
+		"archive:\n  minimum_age: -1h\n",
+		"archive:\n  minimum_age: 721h\n  retirement:\n    hot_window: 720h\n",
+		"archive:\n  retirement:\n    batch_size: 201\n",
+		"archive:\n  retirement:\n    enabled: true\n",
+	} {
+		if _, err := LoadFromBytes([]byte(prefix + tail)); err == nil {
+			t.Fatal("unsafe retention configuration accepted", tail)
+		}
+	}
+	cfg, err := LoadFromBytes([]byte(prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Archive.MinimumAge.Std() != 720*time.Hour || cfg.Archive.Retirement.HotWindow.Std() != 720*time.Hour || cfg.Archive.Retirement.Enabled {
+		t.Fatal("retention defaults are not conservative")
+	}
+}

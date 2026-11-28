@@ -30,13 +30,22 @@ type Config struct {
 // ArchiveConfig is startup-only and disabled by default. Destination credentials
 // use existing secret expansion; enabling never permits deletion or expiry.
 type ArchiveConfig struct {
-	Enabled     bool              `yaml:"enabled"`
-	Environment string            `yaml:"environment"`
-	Bucket      string            `yaml:"bucket"`
-	Endpoint    string            `yaml:"endpoint"`
-	Region      string            `yaml:"region"`
-	Prefix      string            `yaml:"prefix"`
-	Auth        ycloud.AuthConfig `yaml:"auth"`
+	Enabled     bool                `yaml:"enabled"`
+	MinimumAge  configutil.Duration `yaml:"minimum_age"`
+	Retirement  RetirementConfig    `yaml:"retirement"`
+	Environment string              `yaml:"environment"`
+	Bucket      string              `yaml:"bucket"`
+	Endpoint    string              `yaml:"endpoint"`
+	Region      string              `yaml:"region"`
+	Prefix      string              `yaml:"prefix"`
+	Auth        ycloud.AuthConfig   `yaml:"auth"`
+}
+
+// RetirementConfig separates deletion authority from non-destructive export.
+type RetirementConfig struct {
+	Enabled   bool                `yaml:"enabled"`
+	HotWindow configutil.Duration `yaml:"hot_window"`
+	BatchSize int                 `yaml:"batch_size"`
 }
 
 // ServiceConfig describes HTTP and health listen ports.
@@ -133,6 +142,15 @@ func LoadFromBytes(data []byte) (*Config, error) {
 }
 
 func defaults(cfg *Config) {
+	if cfg.Archive.MinimumAge.Std() == 0 {
+		cfg.Archive.MinimumAge.Duration = 30 * 24 * time.Hour
+	}
+	if cfg.Archive.Retirement.HotWindow.Std() == 0 {
+		cfg.Archive.Retirement.HotWindow.Duration = 30 * 24 * time.Hour
+	}
+	if cfg.Archive.Retirement.BatchSize == 0 {
+		cfg.Archive.Retirement.BatchSize = 200
+	}
 	if cfg.Service.Name == "" {
 		cfg.Service.Name = "csar-audit"
 	}
@@ -187,6 +205,12 @@ func defaults(cfg *Config) {
 }
 
 func (c *Config) validate() error {
+	if err := c.Archive.ValidateRetention(); err != nil {
+		return err
+	}
+	if c.Archive.Retirement.Enabled && !c.Archive.Enabled {
+		return fmt.Errorf("retirement requires archive.enabled")
+	}
 	if c.Database.IngestOnly && c.Archive.Enabled {
 		return fmt.Errorf("archive must be disabled in database.ingest_only mode")
 	}
@@ -260,4 +284,25 @@ func (t TLSSection) ToTLSx() tlsx.ServerConfig {
 		ClientCAFile: t.ClientCAFile,
 		MinVersion:   t.MinVersion,
 	}
+}
+
+// ValidateRetention also applies to archive-only operator configuration.
+func (c *ArchiveConfig) ValidateRetention() error {
+	if c.MinimumAge.Std() < 30*24*time.Hour {
+		return fmt.Errorf("archive.minimum_age must retain at least 720h")
+	}
+	if c.Retirement.HotWindow.Std() < c.MinimumAge.Std() {
+		return fmt.Errorf("retirement.hot_window cannot precede archive.minimum_age")
+	}
+	if c.Retirement.BatchSize < 1 || c.Retirement.BatchSize > 200 {
+		return fmt.Errorf("retirement.batch_size must be between 1 and 200")
+	}
+	return nil
+}
+
+// DefaultRetention applies conservative operator defaults without runtime settings.
+func (c *ArchiveConfig) DefaultRetention() {
+	cfg := Config{Archive: *c}
+	defaults(&cfg)
+	*c = cfg.Archive
 }

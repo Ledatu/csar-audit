@@ -55,6 +55,11 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	result.StorageCoverage, err = h.storageCoverage(ctx)
+	if err != nil {
+		httpx.WriteError(w, csarerrors.Internalf("audit storage coverage unavailable"))
+		return
+	}
 	result.FilterContract = "caller-v1"
 	result.Window = filter.InvestigationBounds()
 	httpx.WriteJSON(w, http.StatusOK, result)
@@ -74,6 +79,11 @@ func (h *Handler) handleGroups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	result.StorageCoverage, err = h.storageCoverage(ctx)
+	if err != nil {
+		httpx.WriteError(w, csarerrors.Internalf("audit storage coverage unavailable"))
+		return
+	}
 	result.FilterContract = "caller-v1"
 	result.Window = filter.InvestigationBounds()
 	httpx.WriteJSON(w, http.StatusOK, result)
@@ -201,4 +211,13 @@ func parseInvestigation(q map[string][]string, f *store.ListFilter) error {
 	}
 
 	return f.ValidateInvestigation(time.Now())
+}
+
+func (h *Handler) storageCoverage(ctx context.Context) (*store.StorageCoverage, error) {
+	if provider, ok := h.store.(interface {
+		StorageCoverage(context.Context) (*store.StorageCoverage, error)
+	}); ok {
+		return provider.StorageCoverage(ctx)
+	}
+	return nil, nil
 }
