@@ -191,6 +191,7 @@ func TestSelectedDatesProofAndRetirementWithoutOtherPayloadDownloads(t *testing.
 		t.Fatal(err)
 	}
 	before = len(objects.opens)
+	verified := proofIdentities(t, j)
 	for {
 		job, receipt, err := j.NextRunJob(ctx, id, false)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -206,6 +207,7 @@ func TestSelectedDatesProofAndRetirementWithoutOtherPayloadDownloads(t *testing.
 			t.Fatal(err)
 		}
 	}
+	assertRetiredIdentities(t, j, verified)
 	if len(objects.opens) != before {
 		t.Fatal("retirement downloaded other date payloads")
 	}

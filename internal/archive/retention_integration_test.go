@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -43,6 +44,30 @@ func importRecords(t *testing.T, pg *store.Postgres, records []Record) {
 		t.Fatal(err)
 	}
 }
+
+func proofIdentities(t *testing.T, j *Jobs) map[string]string {
+	t.Helper()
+	var identities map[string]string
+	err := j.Pool.QueryRow(context.Background(), `SELECT jsonb_object_agg(event_id::text,
+ jsonb_build_array(encode(COALESCE(verified_digest,restored_digest),'hex'),
+ CASE WHEN verified_digest IS NOT NULL THEN verified_received_at ELSE restored_received_at END)::text)
+ FROM audit_archive_members`).Scan(&identities)
+	if err != nil || len(identities) == 0 {
+		t.Fatal("missing verified identities", err)
+	}
+	return identities
+}
+
+func assertRetiredIdentities(t *testing.T, j *Jobs, expected map[string]string) {
+	t.Helper()
+	var actual map[string]string
+	err := j.Pool.QueryRow(context.Background(), `SELECT jsonb_object_agg(id::text,
+ jsonb_build_array(encode(fingerprint,'hex'),received_at)::text) FROM audit_retired_events`).Scan(&actual)
+	if err != nil || !reflect.DeepEqual(actual, expected) {
+		t.Fatal("retired identities or receipt timestamps differ from verified proof", err)
+	}
+}
+
 func exportRun(t *testing.T, j *Jobs, objects *fakeObjects) string {
 	t.Helper()
 	ctx := context.Background()
@@ -138,11 +163,13 @@ func TestRetentionFullRestoreBeforeAnyRemoval(t *testing.T) {
 	if err := j.PrepareRetirement(ctx, id); err != nil {
 		t.Fatal(err)
 	}
+	verified := proofIdentities(t, j)
 	for _, job := range []string{first, second} {
 		if _, err := j.RetireJob(ctx, id, job, 30*24*time.Hour); err != nil {
 			t.Fatal(err)
 		}
 	}
+	assertRetiredIdentities(t, j, verified)
 	if err := j.FinishRun(ctx, id); err != nil {
 		t.Fatal(err)
 	}

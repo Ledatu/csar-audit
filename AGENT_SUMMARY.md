@@ -1,3 +1,8 @@
+Retirement copies the proof fingerprint only after locked-source validation,
+avoiding a repeated calculation in the registry INSERT. The database delete guard
+still independently recomputes it; age, receipt, membership and replay checks remain.
+No identity format, schema, receiver or transport changes are required.
+
 Optional daily units run `retention-runner.py --until-complete`: one fixed cohort
 per calendar activation, child600s/activation23h bounds, durable reconciliation,
 and no second cohort after completion. Retirement activation remains explicitly

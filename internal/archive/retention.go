@@ -432,9 +432,12 @@ func (j *Jobs) RetireJob(ctx context.Context, runID, jobID string, window time.D
 		if valid != count {
 			return errors.New("retirement would remove recent or missing history")
 		}
-		// Re-compare with the exact source identity captured during verification.
+		// The locked rows already matched these proof identities above. Reuse
+		// those digests; the database delete guard independently rechecks them.
 		tag, err := tx.Exec(ctx, `INSERT INTO audit_retired_events(id,fingerprint,received_at,job_id)
- SELECT e.id,audit_identity_v1(e),e.received_at,$2 FROM audit_events e WHERE id=ANY($1::uuid[]) ORDER BY id`, ids, jobID)
+ SELECT e.id,COALESCE(m.verified_digest,m.restored_digest),e.received_at,$2
+ FROM audit_events e JOIN audit_archive_members m ON m.event_id=e.id AND m.job_id=$2
+ WHERE e.id=ANY($1::uuid[]) ORDER BY e.id`, ids, jobID)
 		if err != nil {
 			return err
 		}
