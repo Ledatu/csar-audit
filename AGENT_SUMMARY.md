@@ -1,3 +1,8 @@
+Retention supervisor failure receipts now retain bounded credential-redacted private child output
+and SHA256 hashes, including partial timeout output. Normal reports are unchanged;
+protected diagnostics do not establish commit outcome. Existing same-cohort
+reconciliation, failure limits and one-cohort exit semantics remain unchanged.
+
 Retirement copies the proof fingerprint only after locked-source validation,
 avoiding a repeated calculation in the registry INSERT. The database delete guard
 still independently recomputes it; age, receipt, membership and replay checks remain.

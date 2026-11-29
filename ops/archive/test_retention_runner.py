@@ -1,5 +1,7 @@
 """Exercise supervisor progression without PostgreSQL, cloud access or secrets."""
 import json
+import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -65,6 +67,84 @@ class RunnerTest(unittest.TestCase):
             argv.append("--until-complete")
         return subprocess.run(argv,
                               capture_output=True, text=True, timeout=10)
+
+    def test_failed_child_keeps_private_bounded_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            message = "private child failure " + "x" * 5000
+            binary = "#!/usr/bin/env python3\nimport sys\nprint('partial output')\nprint(" + repr(message) + ", file=sys.stderr)\nraise SystemExit(7)\n"
+            result = self.run_fixture(root, binary=binary)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(message, result.stderr)
+            receipts = list((root / "receipts").glob("attempt-*.json"))
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0].stat().st_mode & 0o777, 0o600)
+            receipt = json.loads(receipts[0].read_text())
+            self.assertEqual(receipt["exit"], 7)
+            self.assertEqual(receipt["diagnostics"]["stdout"]["tail"], "partial output\n")
+            error = receipt["diagnostics"]["stderr"]
+            self.assertEqual(len(error["tail"]), 4096)
+            self.assertTrue(error["truncated"])
+            self.assertEqual(error["sha256"], hashlib.sha256((message + "\n").encode()).hexdigest())
+
+    def test_timeout_keeps_partial_bytes_without_advancing_cohort(self):
+        spec = importlib.util.spec_from_file_location("retention_runner_diagnostics", RUNNER)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"binary": "fixture-archive", "writer_config": "writer.yaml",
+                                           "receipt_dir": str(root / "receipts"),
+                                           "health_gate_command": ["fixture-health"]}))
+            settings.chmod(0o600)
+            outcomes = [subprocess.CompletedProcess(["fixture-health"], 0),
+                        subprocess.TimeoutExpired(["fixture-archive"], 25, output=b"partial stdout", stderr=b"partial error")]
+            original_open = Path.open
+            def tracked_open(path, *args, **kwargs):
+                opened = original_open(path, *args, **kwargs)
+                if path.name == "runner.lock":
+                    self.addCleanup(opened.close)
+                return opened
+            with mock.patch.object(Path, "open", autospec=True, side_effect=tracked_open), \
+                 mock.patch.object(sys, "argv", [str(RUNNER), "--settings", str(settings), "--execute"]), \
+                 mock.patch.object(runner.subprocess, "run", side_effect=outcomes), \
+                 self.assertRaisesRegex(SystemExit, "phase incomplete"):
+                runner.main()
+            receipt = json.loads(next((root / "receipts").glob("attempt-*.json")).read_text())
+            self.assertTrue(receipt["uncertain_timeout"])
+            self.assertEqual(receipt["diagnostics"]["stdout"]["tail"], "partial stdout")
+            self.assertEqual(receipt["diagnostics"]["stderr"]["tail"], "partial error")
+            self.assertFalse((root / "receipts/current-run.json").exists())
+
+    def test_partial_diagnostics_tolerate_missing_and_non_utf8_output(self):
+        spec = importlib.util.spec_from_file_location("retention_runner_partial_output", RUNNER)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        self.assertEqual(runner.child_output(None)["tail"], "")
+        raw = b"\xffpartial failure"
+        result = runner.child_output(raw)
+        self.assertIn("partial failure", result["tail"])
+        self.assertEqual(result["sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_failure_diagnostics_redact_credentials_and_keep_error_context(self):
+        spec = importlib.util.spec_from_file_location("retention_runner_redaction", RUNNER)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        dsn = "postgres://fixture-user:fixture-password@localhost/fixture-db"
+        message = "connect refused " + dsn + " password='quoted fixture value' token=inline-fixture Bearer bearer-fixture"
+        with mock.patch.dict(os.environ, {"AUDIT_RETENTION_DATABASE_URL": dsn}):
+            result = runner.child_output(message)
+        for secret in (dsn, "fixture-password", "quoted fixture value", "inline-fixture", "bearer-fixture"):
+            self.assertNotIn(secret, result["tail"])
+        self.assertIn("connect refused", result["tail"])
+        self.assertTrue(result["redacted"])
+        self.assertEqual(result["sha256"], hashlib.sha256(message.encode()).hexdigest())
+        unknown = runner.child_output('request failed https://fixture.invalid/path?token=unknown-fixture')
+        self.assertNotIn('unknown-fixture', unknown['tail'])
+        signed = runner.child_output('request failed\nAuthorization: AWS4-HMAC-SHA256 Credential=fixture, Signature=fixture-signature\n')
+        self.assertNotIn('fixture-signature', signed['tail'])
+        self.assertIn('request failed', signed['tail'])
 
     def test_default_stops_after_full_restore(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -153,7 +233,9 @@ class RunnerTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             receipts = list((root / "receipts").glob("attempt-*.json"))
             self.assertEqual(len(receipts), 1)
-            self.assertIsNone(json.loads(receipts[0].read_text())["report"])
+            receipt = json.loads(receipts[0].read_text())
+            self.assertIsNone(receipt["report"])
+            self.assertEqual(receipt["diagnostics"]["stdout"]["tail"], "invalid\n")
             self.assertFalse((root / "receipts/current-run.json").exists())
 
     def test_daily_drains_one_cohort_and_bounds_each_child(self):
