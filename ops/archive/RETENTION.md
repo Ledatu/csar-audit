@@ -247,3 +247,12 @@ default full restoration imports only newly archived rows into the retained
 isolated target; it does not re-download previous historical cohorts. Normal
 autovacuum reuses hot-table space; do not repeat the initial bulk concurrent
 reindex or rewrite a heap as part of each daily archive.
+
+### Private child failure diagnostics
+
+Failed children, malformed success reports and uncertain timeouts retain private
+credential-redacted stdout/stderr tails (at most 4096 characters per stream), truncation flags and
+SHA256 hashes in the existing mode0600 attempt receipt. These are diagnostic
+observations, never evidence that work did or did not commit. Reconcile the same
+durable cohort before continuing. Child output is not echoed to the system
+journal. Recovery, replay, retry and one-cohort completion rules are unchanged.

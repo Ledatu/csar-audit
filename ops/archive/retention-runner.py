@@ -2,9 +2,11 @@
 """Bounded supervisor for the verified retention CLI; no database/S3 SDK copy."""
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -13,6 +15,25 @@ import uuid
 
 class IncompletePhase(Exception):
     """A recorded child outcome requires durable-state reconciliation."""
+
+
+def child_output(value):
+    """Bound private failure evidence; never retain credential values."""
+    raw = value if isinstance(value, bytes) else (value or "").encode("utf-8")
+    text = raw.decode("utf-8", errors="replace")
+    safe = text
+    for name, secret in os.environ.items():
+        if secret and re.search(r"PASSWORD|PASSWD|TOKEN|SECRET|DSN|PRIVATE_KEY|DATABASE_URL|ACCESS_KEY", name, re.I):
+            safe = safe.replace(secret, "[redacted]")
+    safe = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>]+", "[redacted-url]", safe)
+    safe = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[a-zA-Z0-9._~+/=-]+", "[redacted-auth]", safe)
+    safe = re.sub(r"(?im)\bauthorization\s*[:=]\s*[^\r\n]+", "authorization=[redacted]", safe)
+    safe = re.sub(r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+                  "[redacted-private-key]", safe)
+    safe = re.sub(r"(?i)\b(password|passwd|pwd|token|secret|private_key|access_key|authorization)[\"']?\s*[:=]\s*"
+                  r"(?:'[^']*'|\"[^\"]*\"|[^\s;,]+)", r"\1=[redacted]", safe)
+    return {"tail": safe[-4096:], "truncated": len(safe) > 4096,
+            "redacted": safe != text, "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def progress_key(run):
@@ -140,8 +161,13 @@ def main():
                 except (ValueError, KeyError, TypeError):
                     pass
             receipt = {"phase": phase, "exit": result.returncode, "report": report}
-        except subprocess.TimeoutExpired:
-            receipt = {"phase": phase, "uncertain_timeout": True}
+            if report is None:
+                receipt["diagnostics"] = {"stdout": child_output(result.stdout),
+                                          "stderr": child_output(result.stderr)}
+        except subprocess.TimeoutExpired as exc:
+            receipt = {"phase": phase, "uncertain_timeout": True,
+                       "diagnostics": {"stdout": child_output(exc.output),
+                                       "stderr": child_output(exc.stderr)}}
             report = None
         path = directory / ("attempt-" + str(time.time_ns()) + "-" + str(uuid.uuid4()) + ".json")
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
