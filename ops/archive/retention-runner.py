@@ -117,9 +117,14 @@ def main():
             health = cfg.get("health_gate_command")
             if not isinstance(health, list) or not health or not all(isinstance(v,str) and v for v in health):
                 raise SystemExit("qualified host health gate is required before any mutation")
-            check = subprocess.run(health, capture_output=True, timeout=15)
-            if check.returncode:
-                raise SystemExit("host health gate refused progress; hot history preserved")
+            while True:
+                check = subprocess.run(health, capture_output=True, timeout=15)
+                if check.returncode == 0:
+                    break
+                if not args.until_complete or budget-(time.monotonic()-started)<=65:
+                    raise SystemExit("host health gate refused progress; hot history preserved")
+                print(json.dumps({"outcome":"waiting-for-health","phase":phase}),flush=True)
+                time.sleep(60)
             argv += ["--execute"]
         if phase in ["export", "restore", "retire"]:
             argv += ["--max-steps", str(steps), "--interval", str(interval) + "ms"]

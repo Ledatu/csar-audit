@@ -355,3 +355,29 @@ scope=pathlib.Path''')
 
 if __name__ == "__main__":
     unittest.main()
+
+class AutomaticWaitTest(unittest.TestCase):
+    def test_daily_wait_preserves_phase_and_budget_without_executing_unhealthy_child(self):
+        spec=importlib.util.spec_from_file_location('auto_runner',RUNNER)
+        runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);receipts=root/'receipts'
+            config=dict(binary='archive',writer_config='writer',reader_config='reader',receipt_dir=str(receipts),
+                        max_runtime_seconds=30,batch_steps=1,allow_retirement=True,health_gate_command=['health'])
+            settings=root/'settings.json';settings.write_text(json.dumps(config));settings.chmod(0o600)
+            phases=[];checks=[]
+            def run(argv,**kwargs):
+                if argv==['health']:
+                    checks.append(1)
+                    return subprocess.CompletedProcess(argv,1 if len(checks)<4 else 0)
+                phase=argv[2];phases.append(phase)
+                state={'begin':'exporting','export':'exporting','seal':'sealed','restore':'restored','retire':'retiring','finish':'complete'}[phase]
+                return subprocess.CompletedProcess(argv,0,json.dumps(dict(run=dict(id='00000000-0000-4000-8000-000000000001',state=state,rows=200,retired_rows=200,export_complete=True))),'')
+            def sleep(seconds):
+                self.assertEqual(phases,[])
+                self.assertEqual(seconds,60)
+            with mock.patch.object(sys,'argv',['runner','--settings',str(settings),'--execute','--until-complete']),mock.patch.object(runner.subprocess,'run',side_effect=run),mock.patch.object(runner.time,'sleep',side_effect=sleep) as sleeping:
+                runner.main()
+            self.assertEqual(sleeping.call_count,3)
+            self.assertEqual(phases,['begin','export','seal','restore','retire','finish'])
+            self.assertEqual(json.loads((receipts/'current-run.json').read_text())['state'],'complete')
