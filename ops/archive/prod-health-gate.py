@@ -77,7 +77,7 @@ def wal_recovery(node,row,now):
           'protected recovery evidence required')
   prior=json.loads(state.read_text())
  continuous=(prior.get('epoch')==epoch and 0<=now-prior['last_seen']<=180
-             and row['archived_count']>=prior['archived_count'] and row['pending_segments']==0)
+             and row['archived_count']>=prior['archived_count'])
  since=prior['since'] if continuous else now
  initial=prior['initial_archived'] if continuous else row['archived_count']
  proven=bool(continuous and prior.get('proven'))

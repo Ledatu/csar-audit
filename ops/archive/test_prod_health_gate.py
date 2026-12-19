@@ -114,6 +114,9 @@ class AutoRecoveryTest(HealthGateTest):
             with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery('node2',row,now)
         row.update(archived_count=11,last_archive=319)
         g.wal_recovery('node2',row,320)
+        row['pending_segments']=1
+        g.wal_recovery('node2',row,325)
+        row['pending_segments']=0
         row['failed_count']=2
         with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery('node2',row,330)
         row.update(pending_segments=1)
