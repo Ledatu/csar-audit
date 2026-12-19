@@ -1,3 +1,10 @@
+Daily audit retention waits for health recovery within its existing 23-hour
+budget, checking every minute while preserving its fixed cohort and lock.
+New WAL failures require 120 seconds of continuous drained observations and
+increasing successful archives. Evidence binds the primary, postmaster and
+archiver epoch. Other health failures invalidate it. Each mutation still
+requires all guards. The next daily timer resumes work beyond the budget.
+
 Retention supervisor failure receipts now retain bounded credential-redacted private child output
 and SHA256 hashes, including partial timeout output. Normal reports are unchanged;
 protected diagnostics do not establish commit outcome. Existing same-cohort

@@ -256,3 +256,24 @@ SHA256 hashes in the existing mode0600 attempt receipt. These are diagnostic
 observations, never evidence that work did or did not commit. Reconcile the same
 durable cohort before continuing. Child output is not echoed to the system
 journal. Recovery, replay, retry and one-cohort completion rules are unchanged.
+
+
+## Automatic continuation after WAL recovery
+
+The daily supervisor holds its existing lock and fixed cohort while a health
+check refuses progress. It checks again every 60 seconds within the existing
+23-hour activation budget. Every mutating phase still requires the complete
+health check. A refused check launches no archive or retirement child.
+After the budget expires, the daily timer reconciles that same cohort on its
+next activation. Completing a cohort ends the activation.
+
+New WAL failures require a drained queue and continuous recovery observations
+over at least 120 seconds, separated by no more than 180 seconds, with a rising
+successful archive counter. Recovery evidence binds the physical system,
+primary member, container, postmaster start, archiver reset and failure counter.
+A new error or identity change restarts observation. Other failed checks
+invalidate accumulated evidence. Existing freshness, backlog, replica, backup,
+disk, audit, broker and independent restore checks apply on every attempt.
+The private wal-recovery.json receipt records progress. Historical limits and
+failure receipts are retained. Operators do not need to advance the accepted
+failure timestamp after each recovered incident.

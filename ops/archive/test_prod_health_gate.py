@@ -18,7 +18,7 @@ class HealthGateTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name).resolve()
         (self.root / "receipts").mkdir(mode=0o700)
         (self.root / "deployment.json").write_text(json.dumps({
             "release_dir": str(self.root),
@@ -100,3 +100,47 @@ class HealthGateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class AutoRecoveryTest(HealthGateTest):
+    def row(self):
+        return dict(system_id='sid',container_id='container',postmaster_start='start',
+                    stats_reset='reset',failed_count=1,archived_count=10,
+                    last_failure=100,last_archive=199,pending_segments=0)
+    def test_requires_continuous_drained_progress_and_resets_on_new_failure(self):
+        g=self.gate
+        g.limits['last_archive_failure_by_node']={'node2':0}
+        row=self.row()
+        for now in (200,260):
+            with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery('node2',row,now)
+        row.update(archived_count=11,last_archive=319)
+        g.wal_recovery('node2',row,320)
+        row['failed_count']=2
+        with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery('node2',row,330)
+        row.update(pending_segments=1)
+        with self.assertRaises(g.GateFailure):g.wal_recovery('node2',row,390)
+        row.update(pending_segments=0,archived_count=12)
+        with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery('node2',row,600)
+
+    def test_failure_without_success_missing_identity_and_epoch_change_refuse(self):
+        g=self.gate
+        g.limits['last_archive_failure_by_node']={'node2':0}
+        for change in (dict(last_archive=99),dict(failed_count=None),dict(stats_reset=None)):
+            with self.assertRaises(g.GateFailure):g.wal_recovery('node2',dict(self.row(),**change),200)
+        for field in ('container_id','postmaster_start','stats_reset','primary'):
+            row=self.row()
+            state=self.root/'receipts/wal-recovery.json'
+            if state.exists():state.unlink()
+            with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery('node2',row,200)
+            row['archived_count']=11
+            node='node2'
+            if field=='primary':
+                node='node1';g.limits['last_archive_failure_by_node'][node]=0
+            else:row[field]='new'
+            with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery(node,row,320)
+
+    def test_unrelated_failed_gate_invalidates_recovery_evidence(self):
+        g=self.gate;g.limits['last_archive_failure_by_node']={'node2':0}
+        with self.assertRaises(g.AwaitingWalRecovery):g.wal_recovery('node2',self.row(),200)
+        with contextlib.redirect_stderr(io.StringIO()):
+            g.record_failure(g.GateFailure('disk reserve exhausted'))
+        self.assertFalse((self.root/'receipts/wal-recovery.json').exists())
